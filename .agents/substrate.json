@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "project": {
+    "name": "Groundwork"
+  },
+  "layout": {
+    "source_root": "src",
+    "package": "groundwork"
+  },
+  "substrate_version": "1.0",
+  "substrate_commit": "0000000000000000000000000000000000000000"
+}

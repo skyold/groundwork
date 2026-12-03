@@ -1,0 +1,12 @@
+{
+  "schema_version": 2,
+  "algorithm": "sha256",
+  "bundle_digest": "29f02abe5b5a640f565a979e7683f72c25c4abf6ba1a67baa4675c435820483d",
+  "locked_at": "2026-12-03",
+  "confirmed_by": "skyold",
+  "reason": "initial L2 lock for Groundwork, derived from the substrate (ADR-015 C2)",
+  "decision_refs": [
+    "substrate-derived-bootstrap"
+  ],
+  "issue": "ADR-015-C2"
+}

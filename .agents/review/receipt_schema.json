@@ -1,0 +1,337 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://groundwork.local/schemas/sealed-review-receipt-v1.json",
+  "title": "Groundwork sealed Review receipt v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "risk",
+    "status",
+    "started_at",
+    "finished_at",
+    "wall_clock_ms",
+    "target",
+    "adapter",
+    "input",
+    "boundaries",
+    "execution",
+    "usage",
+    "result",
+    "runner"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "risk": {
+      "type": "string",
+      "enum": ["R0", "R1", "R2", "R3"]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["completed", "failed", "timed_out", "unavailable"]
+    },
+    "started_at": {"type": "string", "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"},
+    "wall_clock_ms": {"type": "integer", "minimum": 0},
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_sha", "head_sha", "merge_base_sha", "complete_comparison", "changed_files"],
+      "properties": {
+        "base_sha": {"$ref": "#/$defs/commitSha"},
+        "head_sha": {"$ref": "#/$defs/commitSha"},
+        "merge_base_sha": {"$ref": "#/$defs/commitSha"},
+        "complete_comparison": {"const": true},
+        "changed_files": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/repositoryPath"}
+        }
+      }
+    },
+    "adapter": {
+      "oneOf": [
+        {"$ref": "#/$defs/codexAdapter"},
+        {"$ref": "#/$defs/dshAdapter"}
+      ]
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_sha256", "prompt_sha256", "prompt_bytes", "output_schema_sha256", "role_sha256", "data_scope"],
+      "properties": {
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "prompt_sha256": {"$ref": "#/$defs/sha256"},
+        "prompt_bytes": {"type": "integer", "minimum": 1},
+        "output_schema_sha256": {"$ref": "#/$defs/sha256"},
+        "role_sha256": {"$ref": "#/$defs/sha256"},
+        "data_scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["classification", "description", "authorization_reference"],
+          "properties": {
+            "classification": {
+              "type": "string",
+              "enum": ["synthetic", "private-repository"]
+            },
+            "description": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            "authorization_reference": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        }
+      }
+    },
+    "boundaries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sandbox", "approval_policy", "ephemeral", "daemon", "websockets", "prompt_transport", "runner_retries", "provider_retry_control", "provider_http_max_retries", "provider_stream_max_retries", "provider_request_count_visibility", "disabled_features", "tool_catalog_visibility", "observed_tool_calls", "observed_unknown_items", "observed_cli_notices", "network", "forwarded_environment"],
+      "properties": {
+        "sandbox": {"const": "read-only"},
+        "approval_policy": {"const": "never"},
+        "ephemeral": {"const": true},
+        "daemon": {"const": false},
+        "websockets": {"const": false},
+        "prompt_transport": {"const": "stdin"},
+        "runner_retries": {"const": 0},
+        "provider_retry_control": {"type": "string", "enum": ["config_forced_zero", "not_overridable_by_runner"]},
+        "provider_http_max_retries": {"type": ["integer", "null"]},
+        "provider_stream_max_retries": {"type": ["integer", "null"]},
+        "provider_request_count_visibility": {
+          "type": "string",
+          "enum": ["not_exposed_by_codex_cli", "session_request_header"]
+        },
+        "disabled_features": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "tool_catalog_visibility": {
+          "type": "string",
+          "enum": ["not_exposed_by_codex_cli", "session_request_header"]
+        },
+        "observed_tool_calls": {"type": "integer", "minimum": 0},
+        "observed_unknown_items": {"type": "integer", "minimum": 0},
+        "observed_cli_notices": {"type": "integer", "minimum": 0},
+        "network": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["egress", "proxy_scheme", "proxy_host", "proxy_port"],
+          "properties": {
+            "egress": {"type": "string", "enum": ["direct", "loopback_proxy"]},
+            "proxy_scheme": {"type": ["string", "null"], "enum": ["http", "https", null]},
+            "proxy_host": {"type": ["string", "null"]},
+            "proxy_port": {"type": ["integer", "null"], "minimum": 1, "maximum": 65535}
+          }
+        },
+        "forwarded_environment": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter_invocation_count", "timeout_seconds", "exit_code", "termination_signal", "terminal_completed", "descendant_cleanup", "process_group_verified", "process_group_remaining", "event_parse_error", "request_header_count", "observed_retry_events", "durable_terminal_kind", "session_sha256", "session_bytes", "session_audit_error", "sleep_inhibition", "stdout", "stderr"],
+      "properties": {
+        "adapter_invocation_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 900},
+        "exit_code": {"type": ["integer", "null"]},
+        "termination_signal": {"type": ["string", "null"]},
+        "terminal_completed": {"type": "boolean"},
+        "descendant_cleanup": {"type": "boolean"},
+        "process_group_verified": {"type": "boolean"},
+        "process_group_remaining": {"type": "boolean"},
+        "event_parse_error": {
+          "type": ["string", "null"],
+          "enum": [
+            "invalid_jsonl_event",
+            "event_line_too_long",
+            "invalid_terminal_usage",
+            "invalid_dsh_event",
+            "invalid_dsh_event_sequence",
+            "dsh_error_event",
+            null
+          ]
+        },
+        "request_header_count": {"type": ["integer", "null"], "minimum": 0},
+        "observed_retry_events": {"type": ["integer", "null"], "minimum": 0},
+        "durable_terminal_kind": {"type": ["string", "null"]},
+        "session_sha256": {
+          "anyOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]
+        },
+        "session_bytes": {"type": "integer", "minimum": 0},
+        "session_audit_error": {"type": ["string", "null"]},
+        "sleep_inhibition": {
+          "type": "string",
+          "enum": [
+            "not-requested",
+            "darwin-caffeinate-dimsu",
+            "unavailable-non-darwin"
+          ]
+        },
+        "stdout": {"$ref": "#/$defs/streamSummary"},
+        "stderr": {"$ref": "#/$defs/streamSummary"}
+      }
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token_visibility", "input_tokens", "cached_input_tokens", "output_tokens", "cost_visibility", "cost_value"],
+      "properties": {
+        "token_visibility": {
+          "type": "string",
+          "enum": [
+            "terminal_event",
+            "not_exposed_by_codex_cli",
+            "not_exposed_by_dsh_cli"
+          ]
+        },
+        "input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "cached_input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "output_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "cost_visibility": {
+          "type": "string",
+          "enum": ["not_exposed_by_codex_cli", "not_exposed_by_dsh_cli"]
+        },
+        "cost_value": {"type": "null"}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "report_written", "report_sha256", "report_bytes", "diagnostic_code"],
+      "properties": {
+        "verdict": {"type": ["string", "null"], "enum": ["findings", "no_findings", "unavailable", null]},
+        "report_written": {"type": "boolean"},
+        "report_sha256": {"anyOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "report_bytes": {"type": "integer", "minimum": 0},
+        "diagnostic_code": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "provider_timeout",
+            "provider_spawn_error",
+            "diagnostic_stream_error",
+            "orphaned_descendant_cleanup",
+            "orphaned_process_group_remaining",
+            "provider_exit_nonzero",
+            "missing_terminal_completed",
+            "model_tool_call_observed",
+            "unknown_model_item_observed",
+            "missing_report",
+            "unreadable_report",
+            "empty_report",
+            "oversized_report",
+            "invalid_report",
+            "reviewer_abstained",
+            "executable_changed_during_run",
+            "report_output_race",
+            "report_write_error",
+            "dsh_session_audit_failed",
+            "dsh_session_boundary_violation",
+            "dsh_durable_terminal_not_completed",
+            "adapter_contract_changed_during_run"
+          ]
+        }
+      }
+    },
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "sha256", "request_schema_sha256", "receipt_schema_sha256"],
+      "properties": {
+        "version": {"const": "1.3"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "request_schema_sha256": {"$ref": "#/$defs/sha256"},
+        "receipt_schema_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  },
+  "$defs": {
+    "commitSha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "repositoryPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    },
+    "codexAdapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "egress_mode", "provider", "base_url", "model", "reasoning_effort", "tool_version", "executable_sha256"],
+      "properties": {
+        "name": {"const": "codex"},
+        "egress_mode": {"type": "string", "enum": ["platform_api", "chatgpt_backend"]},
+        "provider": {"type": "string", "enum": ["sealed_openai", "openai"]},
+        "base_url": {"type": ["string", "null"]},
+        "model": {"const": "gpt-5.6-sol"},
+        "reasoning_effort": {"const": "high"},
+        "tool_version": {"type": "string", "minLength": 1},
+        "executable_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"egress_mode": {"const": "platform_api"}}, "required": ["egress_mode"]},
+          "then": {"properties": {"provider": {"const": "sealed_openai"}, "base_url": {"const": "https://api.openai.com/v1"}}}
+        },
+        {
+          "if": {"properties": {"egress_mode": {"const": "chatgpt_backend"}}, "required": ["egress_mode"]},
+          "then": {"properties": {"provider": {"const": "openai"}, "base_url": {"type": "null"}}}
+        }
+      ]
+    },
+    "dshAdapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "base_url", "provider", "model", "reasoning_effort", "tool_version", "executable_sha256", "overlay_sha256", "runtime_patch_sha256", "composition_sha256", "canonical_composition_sha256", "composition_contract_sha256", "composition_lock_sha256", "generic_storage_isolated"],
+      "properties": {
+        "name": {"const": "dsh"},
+        "base_url": {"type": "null"},
+        "provider": {"const": "deepseek-official"},
+        "model": {"const": "deepseek-flash"},
+        "reasoning_effort": {"const": "low"},
+        "tool_version": {"const": "0.2.2-rc.5"},
+        "executable_sha256": {"$ref": "#/$defs/sha256"},
+        "overlay_sha256": {"$ref": "#/$defs/sha256"},
+        "runtime_patch_sha256": {"$ref": "#/$defs/sha256"},
+        "composition_sha256": {"$ref": "#/$defs/sha256"},
+        "canonical_composition_sha256": {"$ref": "#/$defs/sha256"},
+        "composition_contract_sha256": {"$ref": "#/$defs/sha256"},
+        "composition_lock_sha256": {"$ref": "#/$defs/sha256"},
+        "generic_storage_isolated": {"const": true}
+      }
+    },
+    "streamSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes", "retained_bytes", "truncated", "sha256"],
+      "properties": {
+        "bytes": {"type": "integer", "minimum": 0},
+        "retained_bytes": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

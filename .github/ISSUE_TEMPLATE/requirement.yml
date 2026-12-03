@@ -1,0 +1,115 @@
+name: 顶层需求或目标输入
+description: 保存工程师拥有的 Requirement、最终验收场景和开发 Agent 的授权包络。
+title: "[Requirement] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里保存“为什么做、希望得到什么、怎样由人类检验”，不是直接给开发 Agent 的任意执行指令。
+        开发 Agent 可以在用户授权范围内代为创建此 intake，但必须保留原始需求、标明推断；Codex 只是当前可能的执行引擎。不得填写密钥、真实凭证或不必要的个人数据。
+
+  - type: textarea
+    id: raw_request
+    attributes:
+      label: 原始需求
+      description: 尽量保留工程师的原始表述；后续澄清和 AI 推断不要覆盖本段。
+    validations:
+      required: true
+
+  - type: textarea
+    id: desired_outcome
+    attributes:
+      label: 期望结果与价值
+      description: 描述用户或工程结果，以及为什么值得做；不知道的部分明确写待澄清。
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_scenarios
+    attributes:
+      label: 人类验收场景与成功信号
+      description: 描述工程师将在固定候选 SHA 上怎样检验结果、什么算接受/拒绝；机械 oracle 可由子 WorkItem 细化，但不能改变这里的产品语义。
+      placeholder: |
+        验收者：
+        场景/步骤：
+        预期可观察结果：
+        不可接受结果：
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 当前状态与证据
+      description: 提供现象、用户路径、相关 Issue/PR/文档或已脱敏证据。
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: 约束、非目标与开放问题
+      description: 说明必须保留的行为、明确不做的事项，以及需要 AI 或工程师澄清的问题。
+    validations:
+      required: true
+
+  - type: textarea
+    id: delegation_envelope
+    attributes:
+      label: Delegation Envelope
+      description: 定义开发 Agent 可自主处理的边界；子工作只能继承或收紧。未确定的权限保持禁止。
+      placeholder: |
+        允许范围/禁止范围：
+        风险上限：
+        允许的数据、工具、外部服务和写权限：
+        最大 WorkItem / 持久 Issue / Finding：
+        时间、模型、费用、CI/API 和修复轮次预算：
+        可自动关闭的 issue class 与所需证据：
+        必须停止并请求人类决定的条件：
+    validations:
+      required: true
+
+  - type: dropdown
+    id: urgency
+    attributes:
+      label: 业务紧迫度
+      description: 这是需求输入，不直接成为开发队列优先级。
+      options:
+        - 立即处理 - 存在安全、数据或恢复风险
+        - 近期处理 - 阻塞当前目标
+        - 计划处理 - 正常路线图工作
+        - 探索改进 - 尚不阻塞
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: sensitive_areas
+    attributes:
+      label: 可能涉及的敏感边界
+      options:
+        - label: 产品目标、资本边界或自治规则
+        - label: AI 行为、提示词、检索、工具或评价
+        - label: 认证、隐私、密钥或外部写权限
+        - label: 风险、执行、账本、对账或恢复
+        - label: 真实资金、生产迁移或部署
+        - label: 当前不确定，需要 AI 分析
+
+  - type: textarea
+    id: engineer_review
+    attributes:
+      label: 工程师验收与介入位置
+      description: 默认工程师检验最终 Acceptance Packet，并只在真正的产品/风险决定、越界和不可逆动作处介入；不要求逐条维护开发 Agent 的 WorkItem/子 Issue。
+      placeholder: |
+        最终验收人：
+        需要中途决定的事项：
+        验收是否同时构成对精确 SHA 的合并授权：否/需单独确认
+    validations:
+      required: true
+
+  - type: textarea
+    id: agent_inference
+    attributes:
+      label: 开发 Agent 澄清与推断记录
+      description: 由当前开发 Agent 列出已澄清事实、合理假设、仍需决定的问题和建议 Work Graph；人工直接填写时可写“待 Agent 分析”。
+    validations:
+      required: true

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "algorithm": "sha256",
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "sha256": "99d75f7c00fc840ee3b49b79da9cd3d5f9a3fa6b68c8e3a74fc34148911df3e1"
+    },
+    {
+      "path": "doc/00_project_charter.md",
+      "sha256": "60d04f85ca480d5688b6f51ec5d0fa3e1bc382c49180a69e3cb8b7f2405c5519"
+    },
+    {
+      "path": "doc/01_personal_operating_model.md",
+      "sha256": "ef7d06edeaac6592602a6ea4144f2f65f588ffc2bccc50d7b61ad5e2ff854c10"
+    },
+    {
+      "path": "doc/03_risk_execution_ledger_and_operations.md",
+      "sha256": "d2bb06c54c98b7567e25837d61b62214cb75eeff0f84ccc3075b60b8a3a5d2e5"
+    },
+    {
+      "path": "doc/05_delivery_roadmap_and_gates.md",
+      "sha256": "34d7c72349dde478f80326d1298f1694f80b7a046d078dbf53a3dd32f86b0fe4"
+    },
+    {
+      "path": "doc/06_decision_register.md",
+      "sha256": "233508038bd91f4cf392507c7b849c368eb235272ea8c97b92459b09efd44714"
+    }
+  ]
+}

@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://groundwork.local/schemas/sealed-review-request-v1.json",
+  "title": "Groundwork sealed Review request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "risk",
+    "comparison",
+    "review",
+    "data_scope",
+    "prompt",
+    "prompt_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "risk": {
+      "type": "string",
+      "enum": ["R0", "R1", "R2", "R3"]
+    },
+    "comparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "base_sha",
+        "head_sha",
+        "merge_base_sha",
+        "complete_comparison",
+        "changed_files"
+      ],
+      "properties": {
+        "base_sha": {
+          "$ref": "#/$defs/commitSha"
+        },
+        "head_sha": {
+          "$ref": "#/$defs/commitSha"
+        },
+        "merge_base_sha": {
+          "$ref": "#/$defs/commitSha"
+        },
+        "complete_comparison": {
+          "const": true
+        },
+        "changed_files": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/repositoryPath"
+          }
+        }
+      }
+    },
+    "review": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/codexReview"
+        },
+        {
+          "$ref": "#/$defs/dshReview"
+        }
+      ]
+    },
+    "data_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "classification",
+        "description",
+        "authorization_reference"
+      ],
+      "properties": {
+        "classification": {
+          "type": "string",
+          "enum": ["synthetic", "private-repository"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "authorization_reference": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "prompt": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4194304
+    },
+    "prompt_sha256": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "commitSha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "repositoryPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    },
+    "codexReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adapter",
+        "model",
+        "reasoning_effort",
+        "timeout_seconds",
+        "max_diagnostic_bytes"
+      ],
+      "properties": {
+        "adapter": {"const": "codex"},
+        "model": {"const": "gpt-5.6-sol"},
+        "reasoning_effort": {"const": "high"},
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 900
+        },
+        "max_diagnostic_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1048576
+        }
+      }
+    },
+    "dshReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adapter",
+        "model",
+        "reasoning_effort",
+        "timeout_seconds",
+        "max_diagnostic_bytes"
+      ],
+      "properties": {
+        "adapter": {"const": "dsh"},
+        "model": {"const": "deepseek-flash"},
+        "reasoning_effort": {"const": "low"},
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 900
+        },
+        "max_diagnostic_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1048576
+        }
+      }
+    }
+  }
+}

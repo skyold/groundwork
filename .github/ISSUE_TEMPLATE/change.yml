@@ -1,0 +1,210 @@
+name: 受跟踪的变更
+description: 规划功能、修复、治理更新或其他仓库变更。
+title: ""
+body:
+  - type: markdown
+    attributes:
+      value: |
+        只有需要跨运行恢复、独立排期、长期跟踪或父 PR 之外处置的实质性工作才使用此表单；短期实施步骤保留为 WorkItem。
+        不得填写密钥、真实凭证或未脱敏账户数据。Issue 创建后默认处于 intake；只有父 Requirement、关闭策略、依赖、风险和 Claim 检查完整时，才可进入 ready-for-agent。
+
+  - type: dropdown
+    id: issue_class
+    attributes:
+      label: Issue 类别
+      description: 类别参与决定关闭权限；创建者身份本身不授予关闭权。
+      options:
+        - 人类拥有的独立 Change Issue
+        - 开发 Agent 管理的实施子 Issue
+        - 持久 Finding 修复 Issue
+        - 决策、治理或风险 Issue
+    validations:
+      required: true
+
+  - type: dropdown
+    id: change_type
+    attributes:
+      label: 变更类型
+      options:
+        - 功能或用户结果
+        - 缺陷修复
+        - 测试或验证能力
+        - AI、提示词、工具或评价
+        - 数据、Schema 或迁移
+        - 安全、风险、执行或恢复
+        - 开发工具、CI 或运维
+        - 文档、决策或治理
+    validations:
+      required: true
+
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 建议优先级
+      description: 这是 intake 建议；工程师或授权分流规则确认后才成为队列优先级。
+      options:
+        - P0 - 安全事件、数据损坏或阻塞恢复
+        - P1 - 阻塞当前里程碑或核心结果
+        - P2 - 计划内正常工作
+        - P3 - 改进或可延后工作
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 问题与证据
+      description: 当前哪里错误或缺失，什么证据说明它值得处理？
+      placeholder: 描述观察到的状态、影响和相关链接。
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: 范围
+      description: 说明本次变更将交付什么。
+      placeholder: 范围内……
+    validations:
+      required: true
+
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: 非目标
+      description: 说明本 Issue 不处理的相邻工作。
+      placeholder: 范围外……
+    validations:
+      required: true
+
+  - type: dropdown
+    id: risk
+    attributes:
+      label: 风险等级
+      description: 使用根 AGENTS.md 中的定义；不确定时选择较高等级。
+      options:
+        - R0 - 机械性
+        - R1 - 常规
+        - R2 - 敏感
+        - R3 - 实盘关键
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: affected_areas
+    attributes:
+      label: 影响范围
+      options:
+        - label: 产品或治理文档
+        - label: AI 行为、提示词、工具、检索或评价
+        - label: 数据时点、Schema 或迁移
+        - label: 认证、隐私或凭证
+        - label: 风险、授权、执行、账本、对账或恢复
+        - label: 外部适配器或服务
+        - label: 构建、CI、运维或部署
+
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: 依赖、阻断与重复检查
+      description: 链接父需求、依赖/重复 Issue、开放决定、阶段闸门和已有分支/PR；没有则明确写“无”。
+      placeholder: |
+        Parent requirement:
+        Depends on:
+        Duplicate search:
+        Blocking decisions/gates:
+    validations:
+      required: true
+
+  - type: textarea
+    id: ownership_and_closure
+    attributes:
+      label: 父级、所有权与关闭策略
+      description: 在领取前固定；`created_by=agent` 不能单独成为关闭依据。缺失或冲突时默认由人类拥有。
+      placeholder: |
+        Parent Requirement / envelope version：
+        WorkItem / issue class：
+        Created by：human / agent / validator
+        Closure authority：human / agent-via-controller / validator-via-controller
+        Auto-close policy：completed / duplicate / absorbed / superseded / cancelled / obsolete / finding-resolved / none
+        所需固定 SHA、验证与承接证据：
+        Reopen policy：
+    validations:
+      required: true
+
+  - type: textarea
+    id: permissions
+    attributes:
+      label: 数据、工具与权限边界
+      description: 说明实现和验证允许使用的外部服务、数据与写权限；不得粘贴实际秘密。
+      placeholder: 只读/写入工具、允许的数据、明确禁止的权限……
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准与 oracle
+      description: 列出独立于实现方式、能够判断工作是否完成的可观察结果和不变量。
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: validation
+    attributes:
+      label: 验证计划
+      description: 列出所需测试、Review、评价、故障用例或人工证据。
+      placeholder: 需要执行的命令和收集的证据……
+    validations:
+      required: true
+
+  - type: textarea
+    id: budget
+    attributes:
+      label: 自动化预算与升级条件
+      description: 限制时间、费用/Token、修复轮次、CI/API 次数以及 WorkItem/持久 Issue/Finding 数量；未确定数值时说明由谁在领取前确认。
+      placeholder: |
+        时间/成本预算：
+        最大修复轮次：
+        最大 WorkItem/持久 Issue/finding：
+        无进展或超预算时升级给：
+    validations:
+      required: true
+
+  - type: textarea
+    id: decisions
+    attributes:
+      label: 决策与 ADR 影响
+      description: 标明已确认决定、开放阻断项，以及所需 ADR 或文档更新。
+      placeholder: 决策 ID、阶段闸门，或“无”……
+    validations:
+      required: true
+
+  - type: textarea
+    id: safety
+    attributes:
+      label: 安全、回滚与停止条件
+      description: 说明密钥/真实资金暴露、回滚方式，以及何时必须停止并等待人工决定。
+      placeholder: 安全边界、回滚路径和明确停止条件……
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: readiness
+    attributes:
+      label: Intake 完整性
+      description: 勾选只表示合同已提供，不等于 Issue 已被授权为 ready-for-agent。
+      options:
+        - label: 原始需求、期望结果、范围和非目标已保留并区分。
+          required: true
+        - label: 验收 oracle 不依赖拟采用的实现自证。
+          required: true
+        - label: 已搜索重复 Issue、活动分支和开放 PR。
+          required: true
+        - label: 所有推断、开放决定和需人工批准事项已显式标出。
+          required: true
+        - label: Issue 类别、父 Requirement、关闭权限、自动关闭和重开策略已在实施前固定，且不只依据创建者身份。
+          required: true

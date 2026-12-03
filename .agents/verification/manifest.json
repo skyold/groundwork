@@ -1,0 +1,349 @@
+{
+  "schema_version": 2,
+  "checks": [
+    {
+      "id": "repository-baseline",
+      "description": "Dependency-free repository structure, link, secret-pattern, Python/JSON/restricted-YAML syntax, skill, and legacy-content checks.",
+      "command": [
+        "python3",
+        ".agents/skills/deliver-change/scripts/check_repo.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R0",
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "verification-harness-tests",
+      "description": "Unit tests for target-bound manifests, failures, timeouts, descendant cleanup, bounded output, YAML syntax, target drift, YAML scope, and receipt integrity.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/tests/test_verify_repo.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "intake-readiness-tests",
+      "description": "Unit tests for the deterministic ready-for-agent admission report: fail-closed on incomplete contracts, unconfirmed R2/R3 risk, duplicate or claimed work, unavailable snapshots, and unparsable input.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/tests/test_intake_readiness.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "receipt-binding-tests",
+      "description": "Unit tests for the offline receipt-binding checker: recomputes the receipt digest, requires a passed final-gate receipt for one fixed 40-hex SHA, rejects receipts stored inside the checkout, and requires the PR body to record exactly that SHA and digest.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/tests/test_receipt_record.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "control-plane-tests",
+      "description": "E1 control-plane state store and worktree lifecycle: versioned migrations with rollback, single-instance lock outside the checkout, frozen envelopes, unique claim per work item under concurrency, lease heartbeat and takeover, atomic budget counters, pre-authorized closure policy with zero-write denials, idempotent operation keys, append-only audit triggers, worktree creation from the recorded base SHA with clean-checkout (tracked, untracked and ignored) and path-safety guards, neutralized repository hooks/fsmonitor/filter configuration, creation ownership markers, verify classification (active/missing/dirty/drift/unknown), fast-forward head recording, durable create/remove intents in a sidecar journal beside the database (atomic write before any Git change, directory flock, closed records retained, schema v1 unchanged) that resume after a crash without deleting a worktree whose recorded ownership marker does not match, non-forced removal that keeps the branch and its commits and stops when the recorded directory is already gone without a pending intent, removals that require a pending removal intent, branch names validated with check-ref-format before any intent, resumption that never adopts an unmarked worktree and rechecks the actual HEAD and branch before completing, head recording blocked while a removal is pending, byte-exact `git worktree list --porcelain -z` path comparison, ordered created/head_recorded/removed event chains backed by intent closure, one completion event per successful write, replace refs neutralized with --no-replace-objects and GIT_NO_REPLACE_OBJECTS=1, and cleanup after a post-add validation failure limited to a worktree this call created, and the no-network boundary. E1 control-plane state store: versioned migrations with rollback, single-instance lock outside the checkout, frozen envelopes, unique claim per work item under concurrency, lease heartbeat and takeover, atomic budget counters, pre-authorized closure policy with zero-write denials, idempotent operation keys, append-only audit triggers, the run record layer (schema v2: runs, sequential append-only transitions, artifact digests with idempotent replay, a passive terminal budget snapshot, identities read from the database and revalidated for secret shapes, a claim bound to its work item and base SHA when supplied, six terminal statuses, and take-over that stays a claim-layer operation and leaves previous runs running), plus the no-network/no-environment-read boundary.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_control_plane_tests.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "engine-adapter-tests",
+      "description": "E1 development engine adapters (evidence 4): validated engine contract and run outcomes, deterministic stub covering success/failure/timeout/crash/cancel/partial, the real git-apply tool refusing dirty or off-base worktrees under one monotonic budget and reconciling an interrupted write back to its base, orchestrator binding the worktree to the claim and recording runs, transitions and artifact digests plus the takeover drill, and the offline/no-shell/no-force boundary.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_engine_tests.py"
+      ],
+      "timeout_seconds": 180,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "l2-policy-lock",
+      "description": "Deterministic L2 policy bundle and lock verification (ADR-011, D-100): per-file SHA-256, canonical bundle digest, human-confirmed lock, fail-closed on missing, stale or malformed policy documents, no skip or override surface.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/scripts/check_l2_policy.py",
+        "--json"
+      ],
+      "timeout_seconds": 30,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "l2-policy-tests",
+      "description": "Unit tests for the L2 policy check: positive verification, tampering, missing lock or bundle files, digest determinism, path traversal and symlink rejection, configuration-surface enumeration (argv and environment), and the self-sign co-change ban.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_l2_policy_tests.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "l2-external-policy",
+      "description": "Base-side L2 verification (Issue #77): the checker is read from the base commit and run against the head L2 tree in a temporary directory outside the checkout, so a candidate cannot redefine its own pass condition; a checker that co-changes with L2 content or the policy bundle/lock is refused as a self-sign.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/scripts/check_l2_externally.py",
+        "--repo",
+        ".",
+        "--json"
+      ],
+      "timeout_seconds": 60,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "l2-external-policy-tests",
+      "description": "Tests for the base-side L2 verifier: a registered pending change passes, unregistered content, a self-minted pending digest and a self-signed checker are refused, and the checker bytes provably come from the base commit.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/tests/test_l2_external.py"
+      ],
+      "timeout_seconds": 60,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "sealed-review-runner-tests",
+      "description": "Codex and DSH adapter contract/fault tests for immutable targets, sealed stdin, exact composition, zero configured retries, environment isolation, bounded streams, wall-clock timeouts, descendant cleanup, durable session evidence, structured output, and sanitized receipts.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/validate-change/tests/test_sealed_review.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "autonomy-boundary",
+      "description": "Structural autonomy boundary scan with zero exemptions: runtime code must not import or call process/FFI primitives outside the declared boundary; the source root and package root come from the strict .agents/substrate.json declaration, so a derived repository keeps the same oracle under a different layout; audit scripts may use dynamic argv but must reject shell, executable overrides, wrapper programs and literal git push/gh pr merge; executors may only be called directly; verification manifest commands must be argv arrays free of shell, wrapper and dangerous git forms (E1 evidence 12).",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/scripts/check_autonomy_boundary.py",
+        "--root",
+        "."
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "autonomy-boundary-tests",
+      "description": "Unit tests for the structural autonomy boundary scan: runtime imports and process calls, the declared boundary module, dynamic and literal audit argv, shell/executable=/kwargs unpacking, wrapper programs, manifest command rules, executor reference and dynamic import bypasses, all git push forms, asyncio program-and-operands, semantic merge/deploy/credential rules, fail-closed syntax errors, determinism and missing roots.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/tests/test_autonomy_boundary.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "substrate-boundary",
+      "description": "Fails when any declared substrate path resolves onto an L2 policy slot. The AGENTS.md split has landed, so the two sets are now required to stay disjoint.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/scripts/check_substrate_boundary.py",
+        "--enforce"
+      ],
+      "timeout_seconds": 60,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R0",
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "substrate-boundary-tests",
+      "description": "Unit tests for the substrate boundary checker and its declaration rules.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/tests/test_substrate_boundary.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "substrate-declaration-tests",
+      "description": "Tests for the .agents/substrate.json declaration and the parameterized boundary scan (Issue #86 A1-A4): boundary slots follow the declared package, the same source outside a slot stays a violation, a missing or malformed declaration fails closed instead of defaulting, and no declaration field can exempt a file or move the security oracle.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_substrate_declaration_tests.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "substrate-version",
+      "description": "Substrate version seal (ADR-015 C1, Issue #120): substrate_version is MAJOR.MINOR; substrate_commit is a 40-hex commit resolvable offline, an ancestor of HEAD, and the commit whose own declaration carries the current version; no file under the declared substrate paths may differ from that commit except the declaration's substrate_commit field; the version increases along the seal chain; no skip flag or environment override.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/scripts/check_substrate_version.py"
+      ],
+      "timeout_seconds": 60,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "substrate-version-tests",
+      "description": "Tests for the substrate version checker against throwaway git histories: a sealed introduction passes, missing or malformed fields, an unresolvable or foreign commit, a base pointer that is not a seal, substrate drift (committed, uncommitted or untracked) and a non-increasing version fail, the two-commit bump passes once sealed, and the checker exposes no skip surface.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_substrate_version_tests.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "substrate-derivation-tests",
+      "description": "Tests for scripts/port_substrate.py (Issue #86 A5-A7, Issue #120 C1): the derived repository passes its own copied check_repo and L2 policy verification, the derived L2 digest differs from the source, derivation is deterministic, no source project identifier survives while the safety oracle is copied verbatim, a missing or blank confirmer writes no lock, a non-empty target is refused; pinned derivation (--substrate <ref>) exports the ref with git archive without reading the working tree, records substrate_version and substrate_commit in the derived declaration, passes the derived repository's own R0 gate, refuses an unknown ref, a ref without a declaration or without a version, and removes a derived tree in which a source identifier survives; working-tree mode still works and warns.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_port_substrate_tests.py"
+      ],
+      "timeout_seconds": 300,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "acceptance-packet-tests",
+      "description": "Unit tests for deterministic Acceptance Packet generation bound to a fixed SHA: receipt binding, review strength, criteria coverage, finding disposition, residual risk, rollback, and fail-closed rejection.",
+      "command": [
+        "python3",
+        "-B",
+        ".agents/skills/deliver-change/tests/test_acceptance_packet.py"
+      ],
+      "timeout_seconds": 120,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "id": "drill-tests",
+      "description": "Failure drills for E1 evidence 10: claim crash, lease expiry, engine timeout, unknown GitHub result, failed verification, unavailable review, target SHA drift and rejected acceptance must all recover without widening authority.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_drill_tests.py"
+      ],
+      "timeout_seconds": 300,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    }
+  ]
+}

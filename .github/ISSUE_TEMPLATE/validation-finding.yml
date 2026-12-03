@@ -1,0 +1,155 @@
+name: 验证发现
+description: 记录独立验证发现的缺陷、功能缺口、边界、安全或验证器问题。
+title: "[Finding] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        候选 Finding 默认保存在 Validation Run。只有有证据、可定位、完成重复检查并需要跨运行或父 PR 之外跟踪的发现才建立此持久 Issue。
+        创建 Finding 不代表已经批准修复、优先级、关闭或合并。
+        不得填写密钥、真实凭证、未脱敏账户数据或受保护环境细节。
+
+  - type: dropdown
+    id: finding_type
+    attributes:
+      label: 发现类型
+      options:
+        - 缺陷或行为回归
+        - 需求或功能缺口
+        - 边界或异常路径
+        - 安全、权限或隐私
+        - 可靠性、并发、幂等或恢复
+        - 性能或资源预算
+        - AI 评价、引用或模型行为
+        - 文档或决策漂移
+        - 验证器误报或覆盖缺口
+    validations:
+      required: true
+
+  - type: textarea
+    id: traceability
+    attributes:
+      label: 追溯关系
+      description: 填写父 Requirement、WorkItem/Change Issue、PR、被测 commit SHA 和 Validation Run/证据链接。
+      placeholder: |
+        Parent Requirement: #
+        Parent WorkItem / Change Issue: # / id
+        PR: #
+        Target SHA:
+        Validation Run / Evidence:
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境与版本
+      description: 记录 OS/runtime、配置、数据或 fixture、工具/模型/提示词版本；不得包含秘密。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现或探测方法
+      description: 给出最小、可重复的步骤和精确命令；若无法稳定复现，说明采样与置信度依据。
+      placeholder: |
+        1. ...
+        2. ...
+        命令：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: 预期、实际与被违反的 oracle
+      placeholder: |
+        预期：
+        实际：
+        被违反的验收标准、契约或不变量：
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据
+      description: 链接或粘贴已脱敏的最小日志、测试报告、截图、样本或内容哈希。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重度
+      options:
+        - Blocker - 安全/授权/数据损坏或验收不可成立
+        - High - 核心结果错误或高概率严重回归
+        - Medium - 有限范围错误或重要边界缺口
+        - Low - 非阻塞问题、可维护性或轻微文档偏差
+    validations:
+      required: true
+
+  - type: dropdown
+    id: confidence
+    attributes:
+      label: 置信度
+      options:
+        - High - 稳定复现或确定性证据
+        - Medium - 多项证据支持但仍有未知项
+        - Low - 候选发现，需要人工或额外验证分流
+    validations:
+      required: true
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: 影响与安全处理
+      description: 说明受影响范围、是否阻塞当前 PR，以及应暂停的动作。
+    validations:
+      required: true
+
+  - type: input
+    id: dedupe_key
+    attributes:
+      label: 去重键
+      description: 使用“组件 + oracle + 失败模式 + 版本范围”的稳定标识，并先搜索已有 Issue。
+      placeholder: component/oracle/failure-mode/version-range
+    validations:
+      required: true
+
+  - type: textarea
+    id: repair_acceptance
+    attributes:
+      label: 修复验收与回归验证
+      description: 描述修复后必须观察到的结果，不要求验证者给出实现方案。
+    validations:
+      required: true
+
+  - type: textarea
+    id: closure_policy
+    attributes:
+      label: 处置、关闭与重开策略
+      description: 实现者不能仅凭作者测试关闭验证者拥有的 Finding；`finding-resolved` 需要独立回归确认。
+      placeholder: |
+        Closure authority：validator-via-controller / human
+        所需修复 SHA 和独立回归证据：
+        Duplicate/absorbed 处置：
+        Reopen trigger：
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: intake_checks
+    attributes:
+      label: 提交检查
+      options:
+        - label: 已搜索重复 Issue，并在有相似项时添加关联。
+          required: true
+        - label: 已绑定不可变 commit SHA，而不是只写分支最新状态。
+          required: true
+        - label: 证据已脱敏，不含密钥、真实凭证或不必要个人数据。
+          required: true
+        - label: 本 Finding 尚未被擅自标记为 ready、合并批准或产品事实。
+          required: true

@@ -1,0 +1,111 @@
+# Groundwork sealed-review overlay for DeepSeek Harness 0.2.2-rc.5.
+#
+# This patch is intentionally version-bound. The runner rejects every other DSH
+# version and validates the fully composed profile before a provider invocation.
+# Patch rows replace the complete row config, so every security-relevant value is
+# restated here instead of inheriting a user default.
+
+- id: tool-plugin-manager
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: agent-instructions
+  disabled: true
+- id: skill-filesystem
+  disabled: true
+- id: tool-working-directory
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-fs-search
+  disabled: true
+- id: tool-skill
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+# Agent teams are a model-facing spawn surface in 0.2.2-rc.5; a sealed Review must
+# never open one, so the row is pinned off exactly like the subagent tools.
+- id: tool-agent-team
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: tool-todo
+  disabled: true
+- id: tool-goal
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: web
+  disabled: true
+- id: web-search-deepseek
+  disabled: true
+- id: web-deepseek-api
+  disabled: true
+- id: web-fetch-http
+  disabled: true
+- id: plan-mode
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: llm-retry
+  disabled: true
+
+- id: llm-deepseek
+  config:
+    reasoningEffort: low
+    maxTokens: 64000
+    models:
+      - id: deepseek-flash
+        name: DeepSeek-V4.1-Flash
+        contextWindow: 1048576
+        maxTokens: 64000
+        systemPromptUpdate: in-history
+    streamIdleTimeoutMs: 120000
+    retryPolicy:
+      mode: normal
+      maxRetries: 0
+
+- id: permission
+  config:
+    defaultPreset: read-only
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: never
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+
+# Headless disables these rows. A sealed Review may use the user's existing DSH
+# account only through DSH's own credential store; the runner never reads or
+# copies credential values and never forwards a provider key in the environment.
+- id: credentials
+  disabled: false
+- id: authorization
+  disabled: false
+- id: deepseek-account
+  disabled: false
