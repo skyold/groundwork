@@ -32,21 +32,36 @@ worktree manager, `gh pr view`, `gh api` for the comment, the trusted
 intake_readiness.py and the target's verify_repo.py inside a detached
 verification worktree.
 
-Gate (ADR-016 rule 4, owner scope 2026-12-05): the pull request must belong to
-a live admission (its head branch names the claim's branch), be an open Draft
-whose body says `Refs #<issue>` and closes nothing. Its head is fetched by
-number and must equal the head gh reported. The change set is
-merge-base(trusted ref, head)..head; when it touches the verification surface
-(ADR-016's fixed list plus every program the trusted ref's manifest runs) the
-conclusion is NEEDS_HUMAN and nothing runs. Otherwise the target's
-verify_repo.py runs at the frozen envelope risk in a controller-owned detached
-worktree with a minimal environment, the receipt is validated with this
-checkout's own receipt validator and bound to the head, and the verification
-fact is recorded. Gate stops there: the Acceptance Packet and
-READY_FOR_ACCEPTANCE need the Review evidence and follow the Review. A repeated
-gate on a head that already has a fact replays it, and the comment is keyed by
-(head, conclusion, receipt digest), so it is written at most once. The
-controller lock is held only for the store phases, never during verification.
+Gate (ADR-016 rule 4, owner scope 2026-12-05): the pull request must come
+from the same repository, name the claim's branch, have been opened after the
+claim was taken, be an open Draft whose body says `Refs #<issue>` and closes
+nothing; only then is the lease extended. The head is fetched by number into
+`refs/groundwork/pr/<N>` and must equal the head gh reported; git runs with
+hooks, the filesystem monitor and auto maintenance off, and a controller
+checkout whose local config could run commands is refused. When the head's
+verification surface (ADR-016's fixed list plus every program the trusted
+ref's manifest runs) differs from the pull request's merge base or from the
+trusted ref, the conclusion is NEEDS_HUMAN and nothing runs. Otherwise the
+target's verify_repo.py runs at the frozen envelope risk in a detached
+worktree under `$GROUNDWORK_STATE_DIR/frontdesk-worktrees/`, with no token
+environment and a throwaway HOME and TMPDIR. The receipt must be new, valid
+under this checkout's own receipt validator, bound to the head and risk, run
+exactly the checks the trusted manifest selects, and agree with the exit
+code; then this run's own verification fact is recorded. Gate always
+verifies afresh and never adopts a fact it did not record itself. Before
+recording it re-reads the pull request and the claim, and refuses when either
+closed meanwhile. Gate stops there: the Acceptance Packet and
+READY_FOR_ACCEPTANCE need the Review evidence and follow the Review. The
+comment is keyed by (pull request, head, conclusion), written at most once,
+and only a comment by the account gh is signed in as counts as already
+written. The controller lock is held only for the store phases, never during
+verification.
+
+Not a sandbox: the code under verification runs as the operator's OS user and
+can read or write what that user can, including this control state. ADR-016
+accepts that gate is not a trusted runner; run gate under an account that
+holds nothing else of value, keep the pilot to R0/R1 work from your own front
+desk, and treat a gate conclusion as the input to Review, never as approval.
 
 Each gate and settle conclusion appends one deduplicated line to
 `northstar.jsonl` beside the control database: the charter's record of human
@@ -103,6 +118,7 @@ try:
     from groundwork.frontdesk import gate as fdgate  # noqa: E402
     from groundwork.frontdesk import (  # noqa: E402
         DEFAULT_LEASE_SECONDS,
+        MAX_LEASE_SECONDS,
         UNAVAILABLE,
         WORKSPACE_CONTROLLER,
         WORKSPACE_EXTERNAL,
@@ -139,7 +155,7 @@ INTAKE_REL = ".agents/skills/deliver-change/scripts/intake_readiness.py"
 VERIFY_REL = ".agents/skills/deliver-change/scripts/verify_repo.py"
 MANIFEST_REL = ".agents/verification/manifest.json"
 RECEIPT_VALIDATOR = Path(__file__).resolve().parent / "verify_repo.py"
-PR_FIELDS = "number,url,state,isDraft,headRefName,headRefOid,body"
+PR_FIELDS = "number,url,state,isDraft,headRefName,headRefOid,body,createdAt,isCrossRepository"
 NORTHSTAR_NAME = "northstar.jsonl"
 GH_TIMEOUT_SECONDS = 120
 VERIFY_TIMEOUT_SECONDS = 3600
@@ -486,16 +502,44 @@ class GhError(Exception):
 
 _REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _REPO_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?")
+# Repository-local configuration that can make git run a command, rewrite the
+# remote or load more configuration. The controller checkout is never shared
+# with a front desk; one that carries such keys is refused, not trusted.
+_RISKY_LOCAL_CONFIG = re.compile(
+    r"(core\.(sshcommand|gitproxy|fsmonitor|hookspath|askpass)"
+    r"|include\..*|includeif\..*|credential\..*|url\..*|http\..*|filter\..*"
+    r"|remote\..*\.(uploadpack|receivepack|proxy|vcs)"
+    r"|protocol\..*|uploadpack\..*|gpg\..*|diff\..*\.command|merge\..*\.driver)",
+    re.IGNORECASE,
+)
 _VERIFIER: Any = None
 
 
 def git_output(
     repo_root: Path, args: list[str], *, label: str, timeout: float = GIT_TIMEOUT_SECONDS
 ) -> bytes:
-    argv = ["git", "--no-replace-objects", "-C", str(repo_root), *args]
+    """Run git with hooks, the filesystem monitor and auto maintenance off."""
+    argv = [
+        "git",
+        "--no-replace-objects",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "-C",
+        str(repo_root),
+        *args,
+    ]
+    environment = dict(os.environ)
+    environment.update({"GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"})
     try:
         completed = subprocess.run(
-            argv, check=False, capture_output=True, timeout=timeout
+            argv, check=False, capture_output=True, timeout=timeout, env=environment
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CommandUnavailable(f"git {label} failed: {exc}") from exc
@@ -503,6 +547,32 @@ def git_output(
         detail = completed.stderr.decode("utf-8", "replace").strip()[:300]
         raise CommandUnavailable(f"git {label} failed: {detail}")
     return completed.stdout
+
+
+def refuse_risky_local_config(repo_root: Path, remote: str) -> None:
+    """Refuse a controller checkout whose local config could run commands."""
+    raw = git_output(repo_root, ["config", "--local", "--null", "--list"], label="config")
+    risky: list[str] = []
+    for entry in raw.decode("utf-8", "replace").split("\0"):
+        key = entry.split("\n", 1)[0].strip()
+        if not key:
+            continue
+        if key.casefold() == f"remote.{remote}.url".casefold():
+            continue  # the fetch remote itself
+        if _RISKY_LOCAL_CONFIG.fullmatch(key):
+            risky.append(key)
+    if risky:
+        raise CommandUnavailable(
+            "the controller checkout's local git config sets keys that can run"
+            f" commands or redirect fetches: {', '.join(sorted(set(risky)))}"
+        )
+    hooks = repo_root / ".git" / "hooks"
+    if hooks.is_dir() and any(
+        entry.is_file() and not entry.name.endswith(".sample") for entry in hooks.iterdir()
+    ):
+        raise CommandUnavailable(
+            f"the controller checkout has active hooks in {hooks}; remove them"
+        )
 
 
 def gh_output(args: list[str], *, cwd: Path, input_text: str | None = None) -> str:
@@ -532,6 +602,12 @@ def checked_remote(value: str) -> str:
     return value
 
 
+def checked_lease(value: int) -> int:
+    if not 1 <= value <= MAX_LEASE_SECONDS:
+        raise CommandUnavailable(f"--lease-seconds must be within 1..{MAX_LEASE_SECONDS}")
+    return value
+
+
 def read_pull_request(
     repo_root: Path, number: int, gh_repo: str | None
 ) -> "fdgate.PullRequestFacts":
@@ -558,6 +634,7 @@ def fetch_pull_head(repo_root: Path, remote: str, number: int, expected: str) ->
             "--quiet",
             "--no-tags",
             "--no-recurse-submodules",
+            "--no-write-fetch-head",
             remote,
             f"+refs/pull/{number}/head:{local_ref}",
         ],
@@ -572,10 +649,7 @@ def fetch_pull_head(repo_root: Path, remote: str, number: int, expected: str) ->
         )
 
 
-def changed_paths(repo_root: Path, trusted_sha: str, head_sha: str) -> list[str]:
-    base = git_output(
-        repo_root, ["merge-base", trusted_sha, head_sha], label="merge-base"
-    ).decode("ascii", "replace").strip()
+def diff_names(repo_root: Path, left: str, right: str) -> list[str]:
     raw = git_output(
         repo_root,
         [
@@ -585,8 +659,8 @@ def changed_paths(repo_root: Path, trusted_sha: str, head_sha: str) -> list[str]
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
-            base,
-            head_sha,
+            left,
+            right,
             "--",
         ],
         label="diff",
@@ -594,16 +668,33 @@ def changed_paths(repo_root: Path, trusted_sha: str, head_sha: str) -> list[str]
     return [path for path in raw.decode("utf-8", "surrogateescape").split("\0") if path]
 
 
-def trusted_manifest_paths(repo_root: Path, trusted_sha: str) -> tuple[str, ...]:
+def changed_paths(repo_root: Path, trusted_sha: str, head_sha: str) -> list[str]:
+    """The pull request's own changes plus every difference from the trusted ref.
+
+    The second set matters for the surface: head must carry exactly the
+    trusted ref's checks, not the older copies of its merge base, which may
+    lack a check main added or still run a program main has since dropped.
+    """
+    base = git_output(
+        repo_root, ["merge-base", trusted_sha, head_sha], label="merge-base"
+    ).decode("ascii", "replace").strip()
+    return sorted(
+        set(diff_names(repo_root, base, head_sha)) | set(diff_names(repo_root, trusted_sha, head_sha))
+    )
+
+
+def trusted_manifest(repo_root: Path, trusted_sha: str) -> dict:
     raw = git_output(
         repo_root, ["cat-file", "blob", f"{trusted_sha}:{MANIFEST_REL}"], label="cat-file"
     )
     try:
-        return manifest_command_paths(json.loads(raw))
+        manifest = json.loads(raw)
+        manifest_command_paths(manifest)
     except ValueError as exc:
         raise CommandUnavailable(
             f"the trusted verification manifest cannot be read: {exc}"
         ) from exc
+    return manifest
 
 
 def receipt_validator() -> Any:
@@ -625,8 +716,10 @@ def receipt_validator() -> Any:
     return _VERIFIER
 
 
-def parse_receipt(path: Path, *, head_sha: str, risk: str) -> tuple[str, str]:
-    """Return (outcome, receipt digest) of a receipt bound to head and risk."""
+def parse_receipt(
+    path: Path, *, head_sha: str, risk: str, check_ids: tuple[str, ...]
+) -> tuple[str, str]:
+    """Return (outcome, receipt digest) of a receipt bound to head, risk and checks."""
     try:
         receipt = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -645,6 +738,11 @@ def parse_receipt(path: Path, *, head_sha: str, risk: str) -> tuple[str, str]:
         raise CommandUnavailable(
             f"the verification receipt ran at {receipt['risk']}, not the admitted {risk}"
         )
+    ran = tuple(sorted(str(check.get("id")) for check in receipt["checks"]))
+    if ran != check_ids:
+        raise CommandUnavailable(
+            f"the receipt ran checks {list(ran)}, the trusted manifest selects {list(check_ids)}"
+        )
     status = receipt["overall_status"]
     if status == "passed" and receipt["final_gate_eligible"] is True:
         outcome = "passed"
@@ -657,12 +755,44 @@ def parse_receipt(path: Path, *, head_sha: str, risk: str) -> tuple[str, str]:
     return outcome, str(receipt["receipt_digest"]["value"])
 
 
-def run_verification(worktree: Path, *, risk: str, head_sha: str, output: Path) -> tuple[str, str]:
-    """Run the target's verify_repo.py in the detached worktree; no credentials."""
-    environment = {key: os.environ[key] for key in VERIFY_ENV_KEYS if os.environ.get(key)}
+def verification_environment(home: Path, scratch: Path) -> dict[str, str]:
+    """A minimal environment: no tokens, a throwaway HOME and TMPDIR.
+
+    This removes credentials carried in the environment and the default
+    configuration lookups under HOME. It is not a sandbox: the code under
+    verification still runs as this OS user (see the module docstring).
+    """
+    environment = {
+        key: os.environ[key] for key in VERIFY_ENV_KEYS if os.environ.get(key)
+    }
     environment.update(
-        {"PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
+        {
+            "HOME": str(home),
+            "TMPDIR": str(scratch),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "NO_COLOR": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
     )
+    return environment
+
+
+VERIFY_EXIT = {"passed": 0, "failed": 1}
+
+
+def run_verification(
+    worktree: Path,
+    *,
+    risk: str,
+    head_sha: str,
+    output: Path,
+    check_ids: tuple[str, ...],
+) -> tuple[str, str]:
+    """Run the target's verify_repo.py in the detached worktree."""
+    if output.exists():
+        raise CommandUnavailable(f"receipt path {output} already exists")
     argv = [
         "python3",
         "-B",
@@ -674,47 +804,56 @@ def run_verification(worktree: Path, *, risk: str, head_sha: str, output: Path) 
         "--output",
         str(output),
     ]
-    try:
-        completed = subprocess.run(
-            argv,
-            check=False,
-            capture_output=True,
-            text=True,
-            cwd=str(worktree),
-            env=environment,
-            timeout=VERIFY_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CommandUnavailable(f"verify_repo.py did not complete: {exc}") from exc
-    if not output.is_file():
+    with tempfile.TemporaryDirectory(prefix="frontdesk-verify-") as scratch:
+        home = Path(scratch) / "home"
+        temporary = Path(scratch) / "tmp"
+        home.mkdir()
+        temporary.mkdir()
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                capture_output=True,
+                text=True,
+                cwd=str(worktree),
+                env=verification_environment(home, temporary),
+                timeout=VERIFY_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CommandUnavailable(f"verify_repo.py did not complete: {exc}") from exc
+    if completed.returncode not in VERIFY_EXIT.values():
         raise CommandUnavailable(
-            f"verify_repo.py wrote no receipt (exit {completed.returncode}):"
+            f"verify_repo.py exited {completed.returncode}:"
             f" {completed.stderr.strip()[-300:]}"
         )
-    return parse_receipt(output, head_sha=head_sha, risk=risk)
+    if not output.is_file():
+        raise CommandUnavailable(f"verify_repo.py wrote no receipt (exit {completed.returncode})")
+    outcome, digest = parse_receipt(output, head_sha=head_sha, risk=risk, check_ids=check_ids)
+    if VERIFY_EXIT[outcome] != completed.returncode:
+        raise CommandUnavailable(
+            f"the receipt says {outcome} but verify_repo.py exited {completed.returncode}"
+        )
+    return outcome, digest
 
 
-def gate_worktree_root(args: argparse.Namespace, database: Path) -> Path:
-    if args.worktree_root:
-        root = Path(args.worktree_root).expanduser().resolve()
-        if not root.is_dir():
-            raise CommandUnavailable(f"worktree root does not exist: {root}")
-        return root
-    root = database.parent / "worktrees"
-    root.mkdir(mode=0o700, exist_ok=True)
+def verification_root(database: Path) -> Path:
+    """Gate worktrees live beside, not inside, the control state of one checkout."""
+    root = database.parents[2] / "frontdesk-worktrees" / database.parent.name
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
     return root
 
 
 def verify_head(
     database: Path,
     repo_root: Path,
-    worktree_root: Path,
     admission: "fdgate.Admission",
     *,
     risk: str,
     head_sha: str,
+    check_ids: tuple[str, ...],
 ) -> tuple[str, str, list[str]]:
     """Verify in a fresh detached worktree; return (outcome, digest, notes)."""
+    worktree_root = verification_root(database)
     receipts = database.parent / "receipts"
     receipts.mkdir(mode=0o700, exist_ok=True)
     output = receipts / f"{admission.claim.id}-{head_sha}-{time.time_ns()}.json"
@@ -725,7 +864,11 @@ def verify_head(
         attempt = manager.create_verification(claim_id, head_sha)
     try:
         outcome, digest = run_verification(
-            Path(attempt.path), risk=risk, head_sha=head_sha, output=output
+            Path(attempt.path),
+            risk=risk,
+            head_sha=head_sha,
+            output=output,
+            check_ids=check_ids,
         )
     finally:
         try:
@@ -747,16 +890,22 @@ def comment_tag(marker: str) -> str:
 class GhCommentAdapter:
     """Write-back adapter for one pull request comment through `gh api`.
 
-    lookup() pages through every comment of the pull request and answers
-    None only after a complete, successful listing; any gh failure raises, so
-    the executor records the outcome as unknown instead of creating again.
+    lookup() pages through every comment of the pull request and answers None
+    only after a complete, successful listing; any gh failure raises, so the
+    executor records the outcome as unknown instead of creating again. Only a
+    comment written by the account gh is signed in as counts: anyone can paste
+    the marker, so a marker in someone else's comment proves nothing.
     """
 
-    def __init__(self, slug: str, number: int, *, host: str | None, cwd: Path) -> None:
+    def __init__(
+        self, slug: str, number: int, *, host: str | None, cwd: Path, body: str
+    ) -> None:
         self._slug = slug
         self._number = number
         self._host = host
         self._cwd = cwd
+        self._body = body
+        self._login: str | None = None
 
     def _api(self, extra: list[str]) -> list[str]:
         args = ["api"]
@@ -767,15 +916,24 @@ class GhCommentAdapter:
     def _endpoint(self) -> str:
         return f"repos/{self._slug}/issues/{self._number}/comments"
 
+    def login(self) -> str:
+        if self._login is None:
+            login = gh_output(self._api(["user", "--jq", ".login"]), cwd=self._cwd).strip()
+            if _LOGIN.fullmatch(login) is None:
+                raise GhError(f"gh reported an unexpected login {login!r}")
+            self._login = login
+        return self._login
+
     def lookup(self, marker: str) -> Mapping[str, Any] | None:
         tag = comment_tag(marker)
+        login = self.login()
         text = gh_output(
             self._api(
                 [
                     "--paginate",
                     self._endpoint(),
                     "--jq",
-                    ".[] | {id: .id, url: .html_url, body: .body}",
+                    ".[] | {id: .id, url: .html_url, body: .body, author: .user.login}",
                 ]
             ),
             cwd=self._cwd,
@@ -784,12 +942,12 @@ class GhCommentAdapter:
             if not line.strip():
                 continue
             item = json.loads(line)
-            if tag in str(item.get("body") or ""):
+            if item.get("author") == login and tag in str(item.get("body") or ""):
                 return {"id": item.get("id"), "url": item.get("url")}
         return None
 
     def create(self, marker: str, payload: Mapping[str, Any]) -> Mapping[str, Any]:
-        body = str(payload["body"]) + "\n" + comment_tag(marker) + "\n"
+        body = self._body + "\n" + comment_tag(marker) + "\n"
         text = gh_output(
             self._api(["--method", "POST", self._endpoint(), "--input", "-"]),
             cwd=self._cwd,
@@ -826,23 +984,27 @@ def post_gate_comment(
     repo_root: Path,
     gh_repo: str | None,
 ) -> dict[str, Any]:
-    """Write the gate comment at most once per (head, conclusion, digest).
+    """Write the gate comment at most once per (pull request, head, conclusion).
 
-    The operation key binds the exact comment. An unknown earlier outcome is
-    reconciled first; only an attempt that GitHub proved absent (settled as
-    failed) moves on to the next attempt-scoped key, so a lost response can
-    never produce a second comment.
+    An unknown earlier outcome is reconciled first; only an attempt that
+    GitHub proved absent (settled as failed) moves on to the next
+    attempt-scoped key, so a lost response never produces a second comment.
     """
     assert result.pr is not None
-    body = fdgate.render_gate_comment(result)
-    payload = fdgate.comment_payload(result, body)
+    payload = fdgate.comment_payload(result)
     report: dict[str, Any] = {}
     try:
         slug, host = comment_target(result.pr, gh_repo)
     except CommandUnavailable as exc:
         report.update(status="not_written", error=str(exc))
         return report
-    adapter = GhCommentAdapter(slug, result.pr.number, host=host, cwd=repo_root)
+    adapter = GhCommentAdapter(
+        slug,
+        result.pr.number,
+        host=host,
+        cwd=repo_root,
+        body=fdgate.render_gate_comment(result),
+    )
     executor = WritebackExecutor(store)
     for attempt in range(1, COMMENT_ATTEMPTS + 1):
         scope = f"frontdesk-gate:pr:{result.pr.number}:attempt:{attempt}"
@@ -969,6 +1131,8 @@ def command_gate(args: argparse.Namespace) -> int:
         database = database_path(state_root(args.state_dir), repo_root)
         resolve_database_path(database, repo_root)
         remote = checked_remote(args.remote)
+        lease_seconds = checked_lease(args.lease_seconds)
+        refuse_risky_local_config(repo_root, remote)
         trusted_sha = resolve_commit(repo_root, args.trusted_ref)
         pr = read_pull_request(repo_root, args.pr, args.gh_repo)
     except (CommandUnavailable, ControlPlaneError, OSError) as exc:
@@ -985,7 +1149,7 @@ def command_gate(args: argparse.Namespace) -> int:
         )
         return finish_gate(result, store=None, notes=[], **{**common, "database": None})
 
-    # Phase A (locked): match the admission, extend its lease, precheck, replay.
+    # Phase A (locked): match the admission, precheck, then extend its lease.
     try:
         instance = locked_store(database, repo_root, args.lock_wait_seconds)
     except (ControllerInstanceLocked, OSError) as exc:
@@ -995,38 +1159,18 @@ def command_gate(args: argparse.Namespace) -> int:
             admission = None
             if store.schema_version() > 0:
                 admission = fdgate.find_admission(store, pr.head_ref)
-            if (
-                admission is not None
-                and pr.state == "OPEN"
-                and fdgate.lease_live(admission.claim)
-            ):
-                store.heartbeat(admission.claim.id, lease_seconds=args.lease_seconds)
-                admission = fdgate.find_admission(store, pr.head_ref)
             check = fdgate.precheck(pr, admission)
             risk = fdgate.admission_risk(store, admission) if admission else None
-            replay = None
-            if admission is not None and check.decision is None:
-                replay = fdgate.recorded_verification(
-                    store, admission.work_item_id, pr.head_sha
-                )
             if check.decision is not None:
                 result = fdgate.GateResult(
                     check.decision, check.reasons, pr=pr, admission=admission, risk=risk
                 )
                 return finish_gate(result, store=store, notes=[], **common)
+            assert admission is not None
             if risk is None:
                 return unavailable("gate", "the admission records no risk ceiling", pr=pr.number)
-            if replay is not None and replay.outcome in ("passed", "failed"):
-                result = fdgate.GateResult(
-                    fdgate.decision_for(replay.outcome),
-                    (),
-                    pr=pr,
-                    admission=admission,
-                    risk=risk,
-                    receipt_digest=replay.receipt_digest,
-                    replayed=True,
-                )
-                return finish_gate(result, store=store, notes=[], **common)
+            store.heartbeat(admission.claim.id, lease_seconds=lease_seconds)
+            admission = fdgate.find_admission(store, pr.head_ref)
     except (ControlPlaneError, OSError, sqlite3.Error) as exc:
         return unavailable("gate", f"control store error: {exc}", pr=pr.number)
     finally:
@@ -1047,23 +1191,25 @@ def command_gate(args: argparse.Namespace) -> int:
                 f" {admission.claim.base_sha}",
             )
         else:
+            manifest = trusted_manifest(repo_root, trusted_sha)
             surface = verification_surface_changes(
                 changed_paths(repo_root, trusted_sha, pr.head_sha),
-                extra=trusted_manifest_paths(repo_root, trusted_sha),
+                extra=manifest_command_paths(manifest),
             )
             if surface:
                 escalation = (
-                    "the change set touches the verification surface; its own checks"
-                    " cannot judge it",
+                    "the verification surface at the head differs from the trusted"
+                    f" ref {args.trusted_ref}; its own checks cannot judge it (if only"
+                    " the trusted ref moved, rebase the branch onto it)",
                 )
             else:
                 outcome, digest, notes = verify_head(
                     database,
                     repo_root,
-                    gate_worktree_root(args, database),
                     admission,
                     risk=risk,
                     head_sha=pr.head_sha,
+                    check_ids=fdgate.manifest_check_ids(manifest, risk),
                 )
     except (CommandUnavailable, ControlPlaneError, OSError, sqlite3.Error) as exc:
         result = fdgate.GateResult(
@@ -1071,43 +1217,57 @@ def command_gate(args: argparse.Namespace) -> int:
         )
         return finish_gate(result, store=None, notes=notes, **common)
 
-    # Phase C (locked): record the fact, comment, north star.
+    # Phase C (locked): re-check the admission and the pull request, then
+    # record this run's own fact, comment and write the north star.
+    try:
+        current_pr = read_pull_request(repo_root, args.pr, args.gh_repo)
+    except CommandUnavailable as exc:
+        return unavailable("gate", str(exc), pr=pr.number)
     try:
         instance = locked_store(database, repo_root, args.lock_wait_seconds)
     except (ControllerInstanceLocked, OSError) as exc:
         return unavailable("gate", f"controller lock unavailable: {exc}", pr=pr.number)
     try:
         with ControlStore(database, checkout_root=repo_root) as store:
+            current = fdgate.find_admission(store, pr.head_ref)
+            changed: list[str] = []
+            if current is None or current.claim.id != admission.claim.id:
+                changed.append("the admission changed while verification ran")
+            elif not fdgate.lease_live(current.claim):
+                changed.append(
+                    f"claim {current.claim.id} is {current.claim.state} or its lease"
+                    " lapsed while verification ran"
+                )
+            if current_pr.state != "OPEN":
+                changed.append(
+                    f"pull request #{pr.number} became {current_pr.state} while"
+                    " verification ran"
+                )
+            if changed:
+                result = fdgate.GateResult(
+                    fdgate.REFUSED, tuple(changed), pr=pr, admission=current, risk=risk
+                )
+                return finish_gate(result, store=None, notes=notes, **common)
+            assert current is not None
+            if current_pr.head_sha != pr.head_sha:
+                notes.append(
+                    f"the pull request head moved to {current_pr.head_sha}; this"
+                    f" conclusion is for {pr.head_sha} only"
+                )
             if escalation:
                 result = fdgate.GateResult(
                     fdgate.NEEDS_HUMAN,
                     escalation,
                     pr=pr,
-                    admission=admission,
+                    admission=current,
                     risk=risk,
                     surface_changes=surface,
                 )
                 return finish_gate(result, store=store, notes=notes, **common)
             assert outcome is not None and digest is not None
-            current = fdgate.find_admission(store, pr.head_ref)
-            if current is None or current.claim.id != admission.claim.id:
-                result = fdgate.GateResult(
-                    fdgate.REFUSED,
-                    ("the admission changed while verification ran",),
-                    pr=pr,
-                    admission=current,
-                    risk=risk,
-                )
-                return finish_gate(result, store=store, notes=notes, **common)
-            replay = fdgate.recorded_verification(store, current.work_item_id, pr.head_sha)
-            if replay is not None and replay.outcome in ("passed", "failed"):
-                outcome, digest, replayed = replay.outcome, replay.receipt_digest, True
-                notes.append("another gate recorded this head first; its fact is reused")
-            else:
-                fdgate.record_verification(
-                    store, current, head_sha=pr.head_sha, outcome=outcome, receipt_digest=digest
-                )
-                replayed = False
+            fdgate.record_verification(
+                store, current, head_sha=pr.head_sha, outcome=outcome, receipt_digest=digest
+            )
             result = fdgate.GateResult(
                 fdgate.decision_for(outcome),
                 (),
@@ -1115,7 +1275,6 @@ def command_gate(args: argparse.Namespace) -> int:
                 admission=current,
                 risk=risk,
                 receipt_digest=digest,
-                replayed=replayed,
             )
             return finish_gate(result, store=store, notes=notes, **common)
     except (ControlPlaneError, OSError, sqlite3.Error) as exc:
@@ -1126,6 +1285,9 @@ def command_gate(args: argparse.Namespace) -> int:
         instance.release()
 
 
+SETTLE_MIN_ATTEMPT_AGE_SECONDS = VERIFY_TIMEOUT_SECONDS + 300
+
+
 def settle_cleanup(
     store: ControlStore,
     admission: "fdgate.Admission",
@@ -1133,12 +1295,25 @@ def settle_cleanup(
     repo_root: Path,
     worktree_root: Path,
 ) -> tuple[list[str], list[str]]:
-    """Remove gate verification worktrees and a controller claim worktree."""
+    """Remove gate verification worktrees and a controller claim worktree.
+
+    An attempt younger than the verification timeout may belong to a gate
+    still running (gate verifies without the controller lock); it is kept.
+    """
     removed: list[str] = []
     kept: list[str] = []
     claim_id = admission.claim.id
     manager = WorktreeManager(store, checkout_root=repo_root, worktree_root=worktree_root)
+    now = time.time()
     for attempt in manager.verification_attempts(claim_id):
+        intent = Path(attempt.path + ".intent")
+        try:
+            age = now - intent.stat().st_mtime
+        except OSError:
+            age = SETTLE_MIN_ATTEMPT_AGE_SECONDS
+        if age < SETTLE_MIN_ATTEMPT_AGE_SECONDS:
+            kept.append(f"{attempt.path}: may belong to a gate still running; settle again later")
+            continue
         try:
             manager.remove_verification(claim_id, attempt.target_sha, attempt.attempt)
             removed.append(attempt.path)
@@ -1207,12 +1382,12 @@ def command_settle(args: argparse.Namespace) -> int:
                     store,
                     admission,
                     repo_root=repo_root,
-                    worktree_root=gate_worktree_root(args, database),
+                    worktree_root=verification_root(database),
                 )
                 payload.update(removed_worktrees=removed, kept_worktrees=kept)
                 if kept:
                     decision = fdgate.NEEDS_HUMAN
-                    reasons.append("some worktrees were kept for inspection; remove them by hand")
+                    reasons.append("some worktrees were kept; inspect them, then settle again")
                 else:
                     decision = fdgate.SETTLED
             payload.update(
@@ -1283,11 +1458,6 @@ def build_parser() -> argparse.ArgumentParser:
     def pull_request(command: argparse.ArgumentParser) -> None:
         command.add_argument("--pr", type=int, required=True, help="pull request number")
         command.add_argument("--gh-repo", help="OWNER/NAME for gh (default: gh's own detection)")
-        command.add_argument(
-            "--worktree-root",
-            help="directory for gate verification worktrees"
-            " (default: worktrees/ beside the control database)",
-        )
         command.add_argument(
             "--lock-wait-seconds", type=float, default=120.0, help="bounded wait for the lock"
         )

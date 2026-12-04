@@ -36,6 +36,8 @@ def pr_data(**overrides: object) -> dict:
         "headRefName": BRANCH,
         "headRefOid": HEAD,
         "body": "Fix the typo.\n\nRefs #12\n",
+        "createdAt": to_iso(utc_now()),
+        "isCrossRepository": False,
     }
     data.update(overrides)
     return data
@@ -92,6 +94,8 @@ class PullRequestFactsTests(unittest.TestCase):
             {"headRefName": ""},
             {"isDraft": "yes"},
             {"state": None},
+            {"createdAt": "yesterday"},
+            {"isCrossRepository": None},
         ):
             with self.subTest(overrides=overrides):
                 with self.assertRaises(fdgate.GateInputError):
@@ -108,6 +112,12 @@ class PullRequestFactsTests(unittest.TestCase):
             (3, 4, 5),
         )
         self.assertEqual(fdgate.closing_references("Refs #12"), ())
+        self.assertEqual(
+            fdgate.closing_references(
+                "Closes owner/repo#7\nFixes https://github.com/o/r/issues/8"
+            ),
+            (7, 8),
+        )
 
 
 class LookupAndPrecheckTests(GateFixture):
@@ -130,6 +140,31 @@ class LookupAndPrecheckTests(GateFixture):
         self.assertEqual(escalation.decision, fdgate.NEEDS_HUMAN)
         self.assertEqual(len(escalation.reasons), 3)
         self.assertIn("#12, #13", escalation.reasons[2])
+
+    def test_forks_and_older_pull_requests_are_refused(self) -> None:
+        admission = self.admit()
+        fork = fdgate.precheck(pr(isCrossRepository=True), admission)
+        self.assertEqual(fork.decision, fdgate.REFUSED)
+        self.assertIn("fork", fork.reasons[0])
+        older = pr(createdAt="2000-01-01T00:00:00Z")
+        self.assertFalse(fdgate.opened_after_claim(older, admission))
+        self.assertEqual(fdgate.precheck(older, admission).decision, fdgate.REFUSED)
+        self.assertEqual(
+            fdgate.settle_precheck(pr(state="CLOSED", createdAt="2000-01-01T00:00:00Z"), admission).decision,
+            fdgate.REFUSED,
+        )
+
+    def test_manifest_check_ids(self) -> None:
+        manifest = {
+            "checks": [
+                {"id": "a", "required_for": ["R0", "R1"]},
+                {"id": "b", "required_for": ["R2"]},
+            ]
+        }
+        self.assertEqual(fdgate.manifest_check_ids(manifest, "R1"), ("a",))
+        self.assertEqual(fdgate.manifest_check_ids(manifest, "R2"), ("b",))
+        with self.assertRaises(fdgate.GateInputError):
+            fdgate.manifest_check_ids({"checks": [{"id": "a"}]}, "R1")
 
     def test_released_or_lapsed_claims_are_refused(self) -> None:
         admission = self.admit()
@@ -160,9 +195,13 @@ class RecordVerificationTests(GateFixture):
             [(a.kind, a.label, a.sha256) for a in run.artifacts],
             [("receipt", "verification-receipt", DIGEST)],
         )
-        found = fdgate.recorded_verification(self.store, admission.work_item_id, HEAD)
-        self.assertEqual(found, recorded)
-        self.assertIsNone(fdgate.recorded_verification(self.store, admission.work_item_id, OTHER_HEAD))
+        facts = [
+            event["payload"]
+            for event in self.store.events()
+            if event["kind"] == "work_item.verification_recorded"
+        ]
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0]["run_id"], recorded.run_id)
 
     def test_failure_requests_changes_and_a_new_head_validates_again(self) -> None:
         admission = self.admit()
@@ -185,9 +224,6 @@ class RecordVerificationTests(GateFixture):
             self.store, admission, head_sha=HEAD, outcome="passed", receipt_digest="e" * 64
         )
         self.assertNotEqual(first.run_id, second.run_id)
-        self.assertEqual(
-            fdgate.recorded_verification(self.store, admission.work_item_id, HEAD), second
-        )
 
     def test_rejects_malformed_inputs(self) -> None:
         admission = self.admit()
@@ -215,8 +251,8 @@ class CommentAndNorthStarTests(GateFixture):
         self.assertIn("I1", body)
         self.assertIn("READY_FOR_ACCEPTANCE", body)
         self.assertEqual(result.required_review, "I1")
-        payload = fdgate.comment_payload(result, body)
-        self.assertEqual(payload["decision"], fdgate.PASSED)
+        payload = fdgate.comment_payload(result)
+        self.assertEqual(payload, {"pr": 7, "head_sha": HEAD, "decision": fdgate.PASSED})
         data = result.as_dict()
         self.assertEqual(data["exit_code"], 0)
         self.assertEqual(data["claim_id"], admission.claim.id)

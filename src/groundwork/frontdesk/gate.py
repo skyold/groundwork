@@ -6,12 +6,20 @@ pull request head, classifies the change set against the verification
 surface, runs the repository's own verification in a controller-owned detached
 worktree on the fixed head SHA, and calls into this module to
 
-- match the pull request to its admission (branch, live lease, open Draft PR,
-  `Refs #N`),
+- match the pull request to its admission (same-repository head branch named
+  by the claim, opened after the claim was taken, live lease, open Draft PR,
+  `Refs #N`, no closing reference),
 - record the observed development run, its receipt artifact and the
   verification fact in the control store,
-- render one deterministic PR comment per (head SHA, conclusion), and
+- render one PR comment per (pull request, head SHA, conclusion), and
 - describe the north-star record line.
+
+Every gate run verifies afresh: a recorded fact is never replayed as a
+conclusion. The code under verification runs as the controller's own OS user
+without a sandbox, so it could write rows into the control store; never
+trusting a fact gate did not record in the same run keeps such a row from
+becoming a PASSED. The run itself is only as trustworthy as that unsandboxed
+execution (ADR-016 "后果"; a trusted runner is future work).
 
 Scope (owner decision 2026-12-05, Requirement #5 W3b): gate stops at the
 verification conclusion and the required Review tier. The Acceptance Packet
@@ -28,12 +36,12 @@ from __future__ import annotations
 
 import hashlib
 import re
+from datetime import timedelta
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from ..control_plane import (
     REQUIRED_REVIEW,
-    VERIFICATION_EVENT_KIND,
     ClaimRecord,
     ControlPlaneError,
     ControlStore,
@@ -72,10 +80,15 @@ TOOLSET_VERSION = "frontdesk-gate-v1"
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _RUN_FRONTDESK = re.compile(r"frontdesk:(?P<frontdesk>[a-z][a-z0-9-]{0,31}):(?P<ticket>.+)")
+# Every form GitHub links as closing: `#N`, `owner/repo#N` and issue URLs.
 _CLOSING = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(?P<number>[0-9]+)\b",
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+"
+    r"(?:[\w.-]+/[\w.-]+#|#|https?://\S+?/issues/)(?P<number>[0-9]+)\b",
     re.IGNORECASE,
 )
+#: Tolerated clock difference between GitHub and this host when a pull request
+#: must have been opened after its admission's claim.
+CLOCK_SKEW_SECONDS = 300
 _STATE_WALK = {
     "CLAIMED": ("IN_PROGRESS", "VALIDATING"),
     "IN_PROGRESS": ("VALIDATING",),
@@ -101,10 +114,12 @@ class PullRequestFacts:
     head_ref: str
     head_sha: str
     body: str
+    created_at: str
+    cross_repository: bool
 
     @classmethod
     def from_gh(cls, data: Mapping[str, Any]) -> "PullRequestFacts":
-        """Parse `gh pr view --json number,url,state,isDraft,headRefName,headRefOid,body`."""
+        """Parse `gh pr view --json` with the PR_FIELDS of the command line."""
         if not isinstance(data, Mapping):
             raise GateInputError("pull request facts are not a JSON object")
         number = data.get("number")
@@ -122,6 +137,16 @@ class PullRequestFacts:
         is_draft = data.get("isDraft")
         if not isinstance(is_draft, bool):
             raise GateInputError("pull request draft flag is not a boolean")
+        created_at = data.get("createdAt")
+        if not isinstance(created_at, str):
+            raise GateInputError("pull request has no creation time")
+        try:
+            from_iso(created_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise GateInputError("pull request creation time is not ISO 8601") from exc
+        cross = data.get("isCrossRepository")
+        if not isinstance(cross, bool):
+            raise GateInputError("pull request cross-repository flag is not a boolean")
         body = data.get("body")
         url = data.get("url")
         return cls(
@@ -132,6 +157,8 @@ class PullRequestFacts:
             head_ref=head_ref,
             head_sha=head_sha,
             body=body if isinstance(body, str) else "",
+            created_at=created_at,
+            cross_repository=cross,
         )
 
 
@@ -152,15 +179,32 @@ class Admission:
     work_item_id: str
     claim: ClaimRecord
     ref: ExternalRef
+    claimed_at: str
 
     @property
     def external_workspace(self) -> bool:
         return self.claim.worktree.startswith(EXTERNAL_WORKTREE_PREFIX)
 
 
+def _claim_times(store: ControlStore) -> dict[str, str]:
+    times: dict[str, str] = {}
+    for event in store.events():
+        if event["kind"] == "work_item.claimed":
+            claim_id = event["payload"].get("claim_id")
+            if isinstance(claim_id, str):
+                times[claim_id] = str(event["at"])
+    return times
+
+
 def find_admission(store: ControlStore, branch: str) -> Admission | None:
-    """The newest front desk admission whose claim names this branch."""
+    """The newest front desk admission whose claim names this branch.
+
+    A branch name repeats when the same Issue is admitted again, so callers
+    also require the pull request to be opened after this claim was taken
+    (`opened_after_claim`), which rejects an older pull request.
+    """
     claims = _claims_by_work_item(store)
+    times = _claim_times(store)
     found: Admission | None = None
     for issue, _key, work_item_id in _added_work_items(store):
         for claim_id in claims.get(work_item_id, []):
@@ -171,8 +215,36 @@ def find_admission(store: ControlStore, branch: str) -> Admission | None:
             if match is None:
                 continue
             ref = ExternalRef(match.group("frontdesk"), match.group("ticket"))
-            found = Admission(issue=issue, work_item_id=work_item_id, claim=claim, ref=ref)
+            found = Admission(
+                issue=issue,
+                work_item_id=work_item_id,
+                claim=claim,
+                ref=ref,
+                claimed_at=times.get(claim_id, ""),
+            )
     return found
+
+
+def opened_after_claim(pr: "PullRequestFacts", admission: Admission) -> bool:
+    try:
+        claimed = from_iso(admission.claimed_at)
+        opened = from_iso(pr.created_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return opened >= claimed - timedelta(seconds=CLOCK_SKEW_SECONDS)
+
+
+def _identity_problem(pr: "PullRequestFacts", admission: Admission | None) -> str | None:
+    if admission is None:
+        return f"no front desk admission names branch {pr.head_ref!r}"
+    if pr.cross_repository:
+        return "the pull request comes from another repository (a fork)"
+    if not opened_after_claim(pr, admission):
+        return (
+            f"pull request #{pr.number} was opened at {pr.created_at}, before claim"
+            f" {admission.claim.id} was taken at {admission.claimed_at}"
+        )
+    return None
 
 
 def lease_live(claim: ClaimRecord) -> bool:
@@ -206,10 +278,10 @@ def precheck(pr: PullRequestFacts, admission: Admission | None) -> Precheck:
     REFUSED: the pull request does not belong to a live admission.
     NEEDS_HUMAN: the delivery broke a delivery rule the front desk accepted.
     """
-    if admission is None:
-        return Precheck(
-            REFUSED, (f"no front desk admission names branch {pr.head_ref!r}",)
-        )
+    problem = _identity_problem(pr, admission)
+    if problem is not None:
+        return Precheck(REFUSED, (problem,))
+    assert admission is not None
     if pr.state != "OPEN":
         return Precheck(REFUSED, (f"pull request #{pr.number} is {pr.state}, not OPEN",))
     if admission.claim.state != "active":
@@ -246,27 +318,6 @@ class RecordedVerification:
     run_id: str
     outcome: str
     receipt_digest: str
-
-
-def recorded_verification(
-    store: ControlStore, work_item_id: str, head_sha: str
-) -> RecordedVerification | None:
-    """The newest verification fact for this head, so a repeated gate replays."""
-    found: RecordedVerification | None = None
-    for event in store.events():
-        if event["kind"] != VERIFICATION_EVENT_KIND:
-            continue
-        if event["subject"] != f"work_item:{work_item_id}":
-            continue
-        payload = event["payload"]
-        if payload.get("head_sha") != head_sha:
-            continue
-        found = RecordedVerification(
-            run_id=str(payload.get("run_id")),
-            outcome=str(payload.get("status")),
-            receipt_digest=str(payload.get("digest")),
-        )
-    return found
 
 
 def _walk_to_validating(store: ControlStore, work_item_id: str) -> None:
@@ -368,7 +419,6 @@ class GateResult:
     risk: str | None = None
     receipt_digest: str | None = None
     surface_changes: tuple[str, ...] = ()
-    replayed: bool = False
     comment: Mapping[str, Any] | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
 
@@ -399,7 +449,6 @@ class GateResult:
             "required_review": self.required_review,
             "receipt_digest": self.receipt_digest,
             "surface_changes": list(self.surface_changes),
-            "replayed": self.replayed,
             "comment": dict(self.comment) if self.comment else None,
         }
         payload.update(self.extra)
@@ -458,16 +507,36 @@ def render_gate_comment(result: GateResult) -> str:
     return "\n".join(lines) + "\n"
 
 
-def comment_payload(result: GateResult, body: str) -> dict[str, Any]:
-    """The write-back payload; its digest is the idempotency key's binding."""
+def comment_payload(result: GateResult) -> dict[str, Any]:
+    """The comment identity bound by the write-back key: one per conclusion.
+
+    A repeated gate on the same head re-verifies and gets a new receipt
+    digest; the PR still gets one comment per (head SHA, conclusion), the
+    first one written.
+    """
     assert result.pr is not None
     return {
         "pr": result.pr.number,
         "head_sha": result.pr.head_sha,
         "decision": result.decision,
-        "receipt_digest": result.receipt_digest,
-        "body": body,
     }
+
+
+def manifest_check_ids(manifest: Mapping[str, Any], risk: str) -> tuple[str, ...]:
+    """The check ids a manifest selects at one risk level, sorted."""
+    checks = manifest.get("checks") if isinstance(manifest, Mapping) else None
+    if not isinstance(checks, list):
+        raise GateInputError("the verification manifest has no checks list")
+    selected: set[str] = set()
+    for check in checks:
+        if not isinstance(check, Mapping) or not isinstance(check.get("id"), str):
+            raise GateInputError("a verification manifest check has no id")
+        required = check.get("required_for")
+        if not isinstance(required, list):
+            raise GateInputError("a verification manifest check has no required_for list")
+        if risk in required:
+            selected.add(check["id"])
+    return tuple(sorted(selected))
 
 
 # -- north star ---------------------------------------------------------------------
@@ -515,8 +584,9 @@ def human_action_for(command: str, decision: str, required_review: str | None) -
 
 
 def settle_precheck(pr: PullRequestFacts, admission: Admission | None) -> Precheck:
-    if admission is None:
-        return Precheck(REFUSED, (f"no front desk admission names branch {pr.head_ref!r}",))
+    problem = _identity_problem(pr, admission)
+    if problem is not None:
+        return Precheck(REFUSED, (problem,))
     if pr.state not in ("MERGED", "CLOSED"):
         return Precheck(
             REFUSED,
@@ -561,6 +631,8 @@ __all__ = [
     "PullRequestFacts",
     "RecordedVerification",
     "admission_risk",
+    "manifest_check_ids",
+    "opened_after_claim",
     "closing_references",
     "comment_payload",
     "decision_for",
@@ -570,7 +642,6 @@ __all__ = [
     "northstar_record",
     "precheck",
     "record_verification",
-    "recorded_verification",
     "references_issue",
     "release_admission",
     "render_gate_comment",

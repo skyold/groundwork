@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tests.frontdesk.support import intake_payload
@@ -46,8 +47,17 @@ print(json.dumps(data, ensure_ascii=False))
 raise SystemExit(data["exit_code"])
 '''
 
-CHECK_FEATURE = '''import sys
+# The check stands in for the pull request's own code running during gate:
+# it records the environment it saw and can merge the pull request mid-run.
+CHECK_FEATURE = '''import json, os, sys
 from pathlib import Path
+probe = Path({probe!r})
+(probe / "environment.json").write_text(json.dumps(sorted(os.environ)), encoding="utf-8")
+if Path("src/merge-during-gate").exists():
+    state = probe / "pr.json"
+    data = json.loads(state.read_text(encoding="utf-8"))
+    data["state"] = "MERGED"
+    state.write_text(json.dumps(data), encoding="utf-8")
 text = Path("src/feature.txt").read_text(encoding="utf-8")
 print("feature:", text.strip())
 sys.exit(1 if "broken" in text else 0)
@@ -74,6 +84,9 @@ home = Path(os.environ["FAKE_GH_DIR"])
 args = sys.argv[1:]
 with (home / "calls.log").open("a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\\n")
+if args and args[0] == "api" and "user" in args:
+    print("groundwork-bot")
+    raise SystemExit(0)
 if args[:2] == ["pr", "view"]:
     print((home / "pr.json").read_text(encoding="utf-8"))
     raise SystemExit(0)
@@ -91,7 +104,7 @@ if args and args[0] == "api":
         body = json.loads(sys.stdin.read())["body"]
         number = len(comments) + 1
         item = {{"id": number, "html_url": "https://github.invalid/c/%d" % number,
-                 "body": body, "endpoint": rest[2]}}
+                 "body": body, "endpoint": rest[2], "author": "groundwork-bot"}}
         comments.append(item)
         store.write_text(json.dumps(comments), encoding="utf-8")
         if (home / "lose-response").exists():
@@ -101,7 +114,8 @@ if args and args[0] == "api":
         raise SystemExit(0)
     if rest[:1] == ["--paginate"]:
         for item in comments:
-            print(json.dumps({{"id": item["id"], "url": item["html_url"], "body": item["body"]}}))
+            print(json.dumps({{"id": item["id"], "url": item["html_url"], "body": item["body"],
+                              "author": item["author"]}}))
         raise SystemExit(0)
 sys.stderr.write("unsupported fake gh call\\n")
 raise SystemExit(2)
@@ -134,7 +148,7 @@ class GateCliFixture(unittest.TestCase):
             self.origin / ".agents/verification/manifest.json",
             json.dumps(MANIFEST, indent=2) + "\n",
         )
-        self.write(self.origin / "tests/check_feature.py", CHECK_FEATURE)
+        self.write(self.origin / "tests/check_feature.py", CHECK_FEATURE.format(probe=str(self.fakegh)))
         self.write(self.origin / "src/feature.txt", "fine\n")
         self.git(self.origin, "add", ".")
         self.git(self.origin, "commit", "-q", "-m", "base")
@@ -223,6 +237,8 @@ class GateCliFixture(unittest.TestCase):
             "headRefName": BRANCH,
             "headRefOid": head,
             "body": "Fix the typo.\n\nRefs #12\n",
+            "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "isCrossRepository": False,
         }
         data.update(overrides)
         (self.fakegh / "pr.json").write_text(json.dumps(data), encoding="utf-8")
@@ -232,6 +248,14 @@ class GateCliFixture(unittest.TestCase):
         data = json.loads(path.read_text(encoding="utf-8"))
         data["state"] = state
         path.write_text(json.dumps(data), encoding="utf-8")
+
+    def add_foreign_comment(self, body: str) -> None:
+        comments = self.comments()
+        comments.append(
+            {"id": len(comments) + 1, "html_url": "https://github.invalid/x", "body": body,
+             "endpoint": "", "author": "frontdesk-bot"}
+        )
+        (self.fakegh / "comments.json").write_text(json.dumps(comments), encoding="utf-8")
 
     def comments(self) -> list[dict]:
         path = self.fakegh / "comments.json"
@@ -254,7 +278,7 @@ class GateCliFixture(unittest.TestCase):
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
     def verification_leftovers(self) -> list[str]:
-        root = self.state_dir() / "worktrees"
+        root = self.state / "frontdesk-worktrees" / self.state_dir().name
         if not root.exists():
             return []
         return sorted(

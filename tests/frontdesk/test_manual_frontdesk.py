@@ -23,6 +23,7 @@ SCRIPT = Path(__file__).resolve().parent / "manual_frontdesk.sh"
 FAKEHUB = '''#!{python}
 """Stands in for the hosting side: open a Draft PR, or merge it as the human."""
 import json, subprocess, sys
+from datetime import datetime, timezone
 from pathlib import Path
 origin, fakegh, number = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 action = sys.argv[4]
@@ -35,7 +36,9 @@ if action == "open":
         "number": int(number),
         "url": "https://github.invalid/example/repo/pull/%s" % number,
         "state": "OPEN", "isDraft": True, "headRefName": branch, "headRefOid": head,
-        "body": "Manual front desk delivery.\\n\\nRefs #12\\n"}}), encoding="utf-8")
+        "body": "Manual front desk delivery.\\n\\nRefs #12\\n",
+        "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "isCrossRepository": False}}), encoding="utf-8")
 elif action == "merge":
     data = json.loads(state.read_text(encoding="utf-8"))
     data["state"] = "MERGED"
