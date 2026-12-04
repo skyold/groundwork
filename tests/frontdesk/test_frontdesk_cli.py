@@ -168,11 +168,59 @@ class FrontdeskCliTests(unittest.TestCase):
         code, payload = self.admit("T-1", "--base-ref", "origin/nope")
         self.assertEqual(code, 2)
         self.assertIn("base revision", payload["reason"])
+        code, payload = self.admit("T-1", "--base-sha", "f" * 40)
+        self.assertEqual(code, 2)
         self.git("rm", "-q", str(INTAKE_REL))
         self.git("commit", "-q", "-m", "drop intake")
-        code, payload = self.admit("T-2", "--base-sha", self.base)
+        without = self.git("rev-parse", "HEAD")
+        code, payload = self.admit("T-2", "--base-sha", without)
         self.assertEqual(code, 2)
         self.assertIn("intake_readiness.py", payload["reason"])
+        self.assertEqual(self.intake_calls(), [])
+
+    def test_intake_runs_from_the_base_commit_not_the_work_tree(self) -> None:
+        (self.repo / INTAKE_REL).write_text(
+            "print('{}')\nraise SystemExit(0)\n", encoding="utf-8"
+        )
+        self.set_intake(intake_payload("NOT_ADMISSIBLE"))
+        code, payload = self.admit("T-1")
+        self.assertEqual(code, 1, payload)
+        self.assertEqual(payload["decision"], "NOT_ADMITTED")
+        self.assertEqual(len(self.intake_calls()), 1)
+
+    def test_status_and_admit_report_store_failures_as_unavailable(self) -> None:
+        _, status = self.cli("status")
+        database = Path(status["database"])
+        database.parent.mkdir(parents=True)
+        database.write_bytes(b"")
+        code, empty = self.cli("status")
+        self.assertEqual(code, 0, empty)
+        self.assertEqual(empty["admissions"], [])
+        database.write_bytes(b"this is not a sqlite database" * 64)
+        code, payload = self.cli("status")
+        self.assertEqual(code, 2, payload)
+        self.assertEqual(payload["decision"], "UNAVAILABLE")
+        code, payload = self.admit("T-1")
+        self.assertEqual(code, 2, payload)
+        self.assertIn("control store error", payload["reason"])
+
+    def test_failed_controller_worktree_releases_the_claim(self) -> None:
+        worktrees = self.root / "worktrees"
+        worktrees.mkdir()
+        (self.repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        code, payload = self.admit(
+            "T-1", "--workspace", "controller", "--worktree-root", str(worktrees)
+        )
+        self.assertEqual(code, 2, payload)
+        self.assertIn("released", payload["reason"])
+        self.assertIsNone(payload["delivery_fragment"])
+        _, status = self.cli("status", "--active")
+        self.assertEqual(status["admissions"], [])
+        (self.repo / "untracked.txt").unlink()
+        code, payload = self.admit(
+            "T-2", "--workspace", "controller", "--worktree-root", str(worktrees)
+        )
+        self.assertEqual(code, 0, payload)
 
     def test_controller_workspace_creates_the_claim_worktree(self) -> None:
         worktrees = self.root / "worktrees"

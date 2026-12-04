@@ -43,6 +43,7 @@ from .admission import (
 from .surface import (
     VERIFICATION_SURFACE_DIRECTORIES,
     VERIFICATION_SURFACE_FILES,
+    manifest_command_paths,
     touches_verification_surface,
     verification_surface_changes,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "admit",
     "branch_for",
     "list_admissions",
+    "manifest_command_paths",
     "render_delivery_fragment",
     "touches_verification_surface",
     "verification_surface_changes",

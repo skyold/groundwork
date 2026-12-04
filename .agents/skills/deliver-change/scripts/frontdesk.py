@@ -14,11 +14,14 @@ Commands (JSON on stdout, fixed exit codes, independent of any front desk):
 
 The control database lives outside the target checkout, under
 `$GROUNDWORK_STATE_DIR` (default `~/.local/state/groundwork`), one directory
-per target checkout. Writes hold the single-instance controller lock; a busy
+per target checkout path. Two clones of the same repository therefore get two
+independent controllers that cannot see each other's claims; the pilot runs one
+controller checkout per repository on one host. Writes hold the single-instance controller lock; a busy
 lock is retried for --lock-wait-seconds before the command reports
 UNAVAILABLE. This script never pushes, never merges and never writes to
-GitHub; the only processes it starts are `git rev-parse` and the target
-repository's read-only intake_readiness.py.
+GitHub; the only processes it starts are `git rev-parse`, `git cat-file` and
+the target repository's read-only intake_readiness.py, taken from the base
+commit rather than the mutable working tree.
 
 The command runs from a Groundwork checkout (it imports the runtime package
 under that checkout's `src/`) and manages another repository through
@@ -31,8 +34,10 @@ import argparse
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -142,33 +147,65 @@ def resolve_commit(repo_root: Path, revision: str) -> str:
     return sha
 
 
-def run_intake(repo_root: Path, issue: int, gh_repo: str | None) -> IntakeReport:
-    script = repo_root / INTAKE_REL
-    if not script.is_file():
-        return IntakeReport.unavailable(f"target repository has no {INTAKE_REL}")
+def read_intake_script(repo_root: Path, base_sha: str) -> bytes:
+    """Return intake_readiness.py as committed at the base, never the work tree.
+
+    A front desk agent may share or edit the checkout; the admission verdict and
+    the risk it reports must come from the reviewed base revision.
+    """
     argv = [
-        "python3",
-        "-B",
-        str(script),
-        "--issue",
-        str(issue),
-        "--repo-root",
+        "git",
+        "--no-replace-objects",
+        "-C",
         str(repo_root),
-        "--json",
+        "cat-file",
+        "blob",
+        f"{base_sha}:{INTAKE_REL}",
     ]
-    if gh_repo:
-        argv += ["--repo", gh_repo]
     try:
         completed = subprocess.run(
-            argv,
-            check=False,
-            capture_output=True,
-            text=True,
-            cwd=str(repo_root),
-            timeout=INTAKE_TIMEOUT_SECONDS,
+            argv, check=False, capture_output=True, timeout=GIT_TIMEOUT_SECONDS
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return IntakeReport.unavailable(f"intake_readiness.py did not complete: {exc}")
+        raise CommandUnavailable(f"git cat-file failed: {exc}") from exc
+    if completed.returncode != 0 or not completed.stdout:
+        raise CommandUnavailable(f"base commit {base_sha} has no {INTAKE_REL}")
+    return completed.stdout
+
+
+def run_intake(
+    repo_root: Path, base_sha: str, issue: int, gh_repo: str | None
+) -> IntakeReport:
+    try:
+        source = read_intake_script(repo_root, base_sha)
+    except CommandUnavailable as exc:
+        return IntakeReport.unavailable(str(exc))
+    with tempfile.TemporaryDirectory(prefix="frontdesk-intake-") as scratch:
+        script = Path(scratch) / "intake_readiness.py"
+        script.write_bytes(source)
+        argv = [
+            "python3",
+            "-B",
+            str(script),
+            "--issue",
+            str(issue),
+            "--repo-root",
+            str(repo_root),
+            "--json",
+        ]
+        if gh_repo:
+            argv += ["--repo", gh_repo]
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                capture_output=True,
+                text=True,
+                cwd=str(repo_root),
+                timeout=INTAKE_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return IntakeReport.unavailable(f"intake_readiness.py did not complete: {exc}")
     return IntakeReport.parse(completed.stdout, exit_code=completed.returncode)
 
 
@@ -204,7 +241,12 @@ def unavailable(command: str, reason: str, **extra: object) -> int:
 def ensure_controller_worktree(
     store: ControlStore, result: AdmissionResult, repo_root: Path, worktree_root: Path
 ) -> str | None:
-    """Create (or resume) the controller-owned worktree; return an error or None."""
+    """Create the controller-owned worktree; return an error or None.
+
+    A fresh claim whose worktree cannot be created is released at once, so a
+    failed admission never leaves an active claim blocking the Issue. The
+    ticket is then closed; the front desk requests again with a new ticket.
+    """
     claim = result.claim
     if claim is None:
         return None
@@ -214,7 +256,14 @@ def ensure_controller_worktree(
     try:
         manager.create(claim.id)
     except ControlPlaneError as exc:
-        return f"controller worktree creation failed: {exc}"
+        try:
+            store.release_claim(
+                claim.id, run_id=claim.run_id, reason="controller worktree creation failed"
+            )
+            released = "the claim was released; request again with a new ticket"
+        except ControlPlaneError as release_error:
+            released = f"the claim could not be released ({release_error})"
+        return f"controller worktree creation failed: {exc}; {released}"
     return None
 
 
@@ -234,7 +283,9 @@ def command_admit(args: argparse.Namespace) -> int:
             worktree_path = str(worktree_root / admission_ids(ref, args.issue).work_item_id)
         elif args.worktree_root:
             raise CommandUnavailable("--worktree-root only applies to --workspace controller")
-        base_sha = args.base_sha or resolve_commit(repo_root, args.base_ref)
+        base_sha = resolve_commit(repo_root, args.base_sha or args.base_ref)
+        if args.base_sha and base_sha != args.base_sha:
+            raise CommandUnavailable("--base-sha must be a full commit SHA present locally")
         request = AdmissionRequest(
             ref=ref,
             issue_number=args.issue,
@@ -261,7 +312,7 @@ def command_admit(args: argparse.Namespace) -> int:
             result = admit(
                 store,
                 request,
-                intake=lambda: run_intake(repo_root, args.issue, args.gh_repo),
+                intake=lambda: run_intake(repo_root, base_sha, args.issue, args.gh_repo),
             )
             payload = result.as_dict()
             if (
@@ -274,13 +325,12 @@ def command_admit(args: argparse.Namespace) -> int:
                     payload.update(
                         decision=UNAVAILABLE,
                         exit_code=EXIT_UNAVAILABLE,
-                        reason=error
-                        + "; the claim stays active, re-run admit to resume or settle it",
+                        reason=error,
                         delivery_fragment=None,
                     )
                 else:
                     payload["worktree"] = worktree_path
-    except (ControlPlaneError, OSError) as exc:
+    except (ControlPlaneError, OSError, sqlite3.Error) as exc:
         return unavailable("admit", f"control store error: {exc}")
     finally:
         instance.release()
@@ -298,8 +348,10 @@ def command_status(args: argparse.Namespace) -> int:
     if database.exists():
         try:
             with ControlStore(database, checkout_root=repo_root) as store:
-                admissions = list_admissions(store)
-        except (ControlPlaneError, OSError) as exc:
+                # A database the first admit has not migrated yet holds nothing.
+                if store.schema_version() > 0:
+                    admissions = list_admissions(store)
+        except (ControlPlaneError, OSError, sqlite3.Error) as exc:
             return unavailable("status", f"control store error: {exc}")
     if args.active:
         admissions = [

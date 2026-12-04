@@ -12,9 +12,13 @@ Pure logic: no process, no Git, no network. The command line entry
 and Git and hands the facts in; every write goes through `ControlStore`.
 
 Idempotency and crash recovery: every record id derives from the external
-reference (front desk name + ticket), so a repeated `admit` for the same
-ticket returns the existing Claim without consulting intake again, and an
-`admit` interrupted between two store transactions resumes on the next call.
+reference (front desk name + ticket) and the Issue number, so a repeated
+`admit` for the same ticket returns the existing Claim without consulting
+intake again, and an `admit` interrupted between two store transactions
+resumes on the next call. A replay whose workspace or agent contradicts the
+recorded Claim is refused, and a resume whose intake risk differs from the
+envelope an interrupted attempt already froze needs a human. The requirement
+keeps the contract digest of the first attempt's intake report.
 """
 
 from __future__ import annotations
@@ -120,9 +124,9 @@ class AdmissionIds:
 def admission_ids(ref: ExternalRef, issue_number: int) -> AdmissionIds:
     key = ref.key
     return AdmissionIds(
-        requirement_id=f"fd-req-{key}",
-        envelope_id=f"fd-env-{key}",
-        graph_id=f"fd-graph-{key}",
+        requirement_id=f"fd-req-{issue_number}-{key}",
+        envelope_id=f"fd-env-{issue_number}-{key}",
+        graph_id=f"fd-graph-{issue_number}-{key}",
         work_item_id=f"fd-{issue_number}-{key}",
     )
 
@@ -514,7 +518,19 @@ def _existing(store: ControlStore, request: AdmissionRequest) -> AdmissionResult
                 request,
                 NOT_ADMITTED,
                 f"the lease of claim {claim.id} expired at {claim.lease_expires_at};"
-                " settle it and request again with a new ticket",
+                " it keeps blocking the Issue until it is settled (`frontdesk.py"
+                " settle`, Requirement #5 W3b) or retired through the controller"
+                " cleanup path; then request again with a new ticket",
+                work_item_id=work_item_id,
+                claim=claim,
+            )
+        mismatch = _replay_mismatch(request, claim)
+        if mismatch is not None:
+            return _result(
+                request,
+                NOT_ADMITTED,
+                f"this ticket was admitted with different parameters ({mismatch});"
+                " repeat the original request or use a new ticket",
                 work_item_id=work_item_id,
                 claim=claim,
             )
@@ -531,6 +547,29 @@ def _existing(store: ControlStore, request: AdmissionRequest) -> AdmissionResult
         " a new request needs a new ticket",
         work_item_id=work_item_id,
     )
+
+
+def _replay_mismatch(request: AdmissionRequest, claim: ClaimRecord) -> str | None:
+    """Name the first request field that contradicts the recorded claim.
+
+    The base SHA is deliberately not compared: a replay usually re-resolves a
+    moving base ref, and the claim's base is the one the result reports.
+    """
+    if claim.worktree != request.worktree:
+        return f"workspace {claim.worktree!r}, requested {request.worktree!r}"
+    if not claim.branch.startswith(f"{request.agent_id}/"):
+        return f"branch {claim.branch!r}, requested agent {request.agent_id!r}"
+    return None
+
+
+def _recorded_risk(store: ControlStore, envelope_id: str) -> str | None:
+    for event in store.events():
+        if event["kind"] == "envelope.registered" and event["subject"] == (
+            f"envelope:{envelope_id}"
+        ):
+            value = event["payload"].get("risk_ceiling")
+            return str(value) if value is not None else None
+    return None
 
 
 def _competing_claim(store: ControlStore, request: AdmissionRequest) -> str | None:
@@ -595,6 +634,16 @@ def admit(
         return _result(request, NOT_ADMITTED, competing, risk=report.risk, intake=report)
 
     ids = admission_ids(request.ref, request.issue_number)
+    recorded = _recorded_risk(store, ids.envelope_id)
+    if recorded is not None and recorded != report.risk:
+        return _result(
+            request,
+            NEEDS_HUMAN,
+            f"an interrupted admission froze envelope {ids.envelope_id} at"
+            f" {recorded}, but intake now reports {report.risk}",
+            risk=report.risk,
+            intake=report,
+        )
     requester = request.requested_by or "unknown"
     try:
         store.record_requirement(

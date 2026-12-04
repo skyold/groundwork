@@ -6,6 +6,7 @@ from __future__ import annotations
 import unittest
 
 from groundwork.frontdesk import (
+    manifest_command_paths,
     touches_verification_surface,
     verification_surface_changes,
 )
@@ -18,6 +19,8 @@ class SurfaceTests(unittest.TestCase):
             ".agents/verification/new-check.json",
             ".agents/policy/l2-bundle.json",
             ".agents/skills/deliver-change/scripts/verify_repo.py",
+            ".agents/skills/deliver-change/scripts/check_repo.py",
+            ".agents/skills/deliver-change/scripts/intake_readiness.py",
             "AGENTS.md",
             "doc/06_decision_register.md",
             "./AGENTS.md",
@@ -44,7 +47,7 @@ class SurfaceTests(unittest.TestCase):
         for path in (
             "src/app.py",
             "README.md",
-            ".agents/skills/deliver-change/scripts/intake_readiness.py",
+            ".agents/skills/deliver-change/SKILL.md",
             ".agents/verification-notes.md",
             "doc/07_other.md",
             "tests/test_app.py",
@@ -55,6 +58,35 @@ class SurfaceTests(unittest.TestCase):
     def test_empty_path_fails_closed(self) -> None:
         self.assertTrue(touches_verification_surface(""))
         self.assertTrue(touches_verification_surface("./"))
+
+    def test_quoted_git_paths_fail_closed(self) -> None:
+        self.assertTrue(
+            touches_verification_surface('".agents/verification/\\346\\265\\213.json"')
+        )
+        self.assertTrue(touches_verification_surface('"src/\\346.py"'))
+
+    def test_manifest_paths_extend_the_surface(self) -> None:
+        manifest = {
+            "schema_version": 2,
+            "checks": [
+                {"id": "a", "command": ["python3", "-B", "tests/run_app_tests.py"]},
+                {"id": "b", "command": ["python3", "tools/lint.py", "--root", "."]},
+                {"id": "c", "command": ["python3", "-m", "unittest"]},
+            ],
+        }
+        paths = manifest_command_paths(manifest)
+        self.assertEqual(paths, ("tests/run_app_tests.py", "tools/lint.py"))
+        self.assertFalse(touches_verification_surface("tests/run_app_tests.py"))
+        changed = verification_surface_changes(
+            ["tests/run_app_tests.py", "tests/test_app.py", "Tools/Lint.py"], extra=paths
+        )
+        self.assertEqual(changed, ("Tools/Lint.py", "tests/run_app_tests.py"))
+
+    def test_unreadable_manifest_raises(self) -> None:
+        for manifest in ({}, {"checks": "x"}, {"checks": [{"command": "python3 x.py"}]}):
+            with self.subTest(manifest=manifest):
+                with self.assertRaises(ValueError):
+                    manifest_command_paths(manifest)
 
     def test_changes_are_sorted_and_deduplicated(self) -> None:
         changed = verification_surface_changes(

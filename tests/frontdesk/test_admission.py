@@ -201,6 +201,59 @@ class AdmitTests(AdmissionFixture):
         self.assertEqual(self.intake_calls, 1)
         self.assertEqual(self.store.work_item_state(ids.work_item_id), "CLAIMED")
 
+    def test_replay_with_contradicting_parameters_is_refused(self) -> None:
+        self.run_admit(self.request("T-1"))
+        controller = self.request(
+            "T-1", workspace=WORKSPACE_CONTROLLER, worktree_path="/tmp/wt/x"
+        )
+        other_agent = AdmissionRequest(
+            ref=ExternalRef("dsh", "T-1"), issue_number=12, base_sha=BASE, agent_id="codex"
+        )
+        for request in (controller, other_agent):
+            with self.subTest(request=request):
+                result = self.run_admit(request)
+                self.assertEqual(result.decision, NOT_ADMITTED)
+                self.assertIn("different parameters", result.reason)
+                self.assertIsNone(result.delivery_fragment)
+        moved_base = AdmissionRequest(
+            ref=ExternalRef("dsh", "T-1"), issue_number=12, base_sha="b" * 40, agent_id="dsh"
+        )
+        replay = self.run_admit(moved_base)
+        self.assertEqual(replay.decision, ADMITTED)
+        assert replay.claim is not None
+        self.assertEqual(replay.claim.base_sha, BASE)
+
+    def test_resume_with_a_different_risk_needs_a_human(self) -> None:
+        ids = admission_ids(ExternalRef("dsh", "T-1"), 12)
+        self.store.record_requirement(ids.requirement_id, title="partial", contract_digest="d")
+        self.store.register_envelope(
+            ids.envelope_id,
+            requirement_id=ids.requirement_id,
+            risk_ceiling="R0",
+            max_work_items=1,
+            allowed_issue_classes=("frontdesk-change",),
+            closure_authority="human",
+        )
+        events = len(self.store.events())
+        result = self.run_admit(self.request("T-1"), report(risk="R1"))
+        self.assertEqual(result.decision, NEEDS_HUMAN)
+        self.assertIn("froze envelope", result.reason)
+        self.assertEqual(len(self.store.events()), events)
+
+    def test_partial_records_of_another_issue_do_not_leak(self) -> None:
+        stale = admission_ids(ExternalRef("dsh", "T-1"), 7)
+        self.store.record_requirement(stale.requirement_id, title="#7", contract_digest="d")
+        result = self.run_admit(self.request("T-1", issue=8), report(number=8))
+        self.assertEqual(result.decision, ADMITTED)
+        fresh = admission_ids(ExternalRef("dsh", "T-1"), 8)
+        self.assertNotEqual(fresh.requirement_id, stale.requirement_id)
+        recorded = [
+            event["subject"]
+            for event in self.store.events()
+            if event["kind"] == "requirement.recorded"
+        ]
+        self.assertIn(f"requirement:{fresh.requirement_id}", recorded)
+
     def test_controller_workspace_records_the_path(self) -> None:
         request = self.request(workspace=WORKSPACE_CONTROLLER, worktree_path="/tmp/wt/x")
         result = self.run_admit(request)
