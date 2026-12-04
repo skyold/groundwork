@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Front desk command line for external dispatchers (ADR-016).
+
+Commands (JSON on stdout, fixed exit codes, independent of any front desk):
+
+  admit   Run the target repository's intake_readiness.py for one Issue and,
+          when the contract passes, record Requirement, Envelope, Work Graph,
+          Work Item and Claim. Exit 0 ADMITTED, 1 NOT_ADMITTED, 2 UNAVAILABLE,
+          3 NEEDS_HUMAN. Repeating the same --frontdesk/--external-ref returns
+          the existing admission without running intake again.
+  status  Read-only list of the front desk admissions of the target repository.
+
+`gate` and `settle` follow in a separate change (Requirement #5, W3b).
+
+The control database lives outside the target checkout, under
+`$GROUNDWORK_STATE_DIR` (default `~/.local/state/groundwork`), one directory
+per target checkout. Writes hold the single-instance controller lock; a busy
+lock is retried for --lock-wait-seconds before the command reports
+UNAVAILABLE. This script never pushes, never merges and never writes to
+GitHub; the only processes it starts are `git rev-parse` and the target
+repository's read-only intake_readiness.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from groundwork.control_plane import (  # noqa: E402
+    ControlPlaneError,
+    ControlStore,
+    ControllerInstance,
+    ControllerInstanceLocked,
+    WorktreeManager,
+)
+from groundwork.frontdesk import (  # noqa: E402
+    DEFAULT_LEASE_SECONDS,
+    UNAVAILABLE,
+    WORKSPACE_CONTROLLER,
+    WORKSPACE_EXTERNAL,
+    WORKSPACE_MODES,
+    AdmissionRequest,
+    AdmissionResult,
+    ExternalRef,
+    IntakeReport,
+    admission_ids,
+    admit,
+    list_admissions,
+)
+
+INTAKE_REL = ".agents/skills/deliver-change/scripts/intake_readiness.py"
+STATE_ENV = "GROUNDWORK_STATE_DIR"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "groundwork"
+DATABASE_NAME = "control.sqlite3"
+INTAKE_TIMEOUT_SECONDS = 300
+GIT_TIMEOUT_SECONDS = 60
+LOCK_POLL_SECONDS = 0.25
+EXIT_UNAVAILABLE = 2
+
+
+class CommandUnavailable(Exception):
+    """A required local input could not be read; reported as UNAVAILABLE."""
+
+
+def state_root(value: str | None) -> Path:
+    raw = value or os.environ.get(STATE_ENV) or str(DEFAULT_STATE_DIR)
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise CommandUnavailable(f"state directory must be absolute: {raw}")
+    return root
+
+
+def database_path(state: Path, repo_root: Path) -> Path:
+    key = hashlib.sha256(str(repo_root).encode("utf-8")).hexdigest()[:16]
+    return state / "frontdesk" / f"{repo_root.name}-{key}" / DATABASE_NAME
+
+
+def repository_root(value: str) -> Path:
+    root = Path(value).expanduser().resolve()
+    if not root.is_dir():
+        raise CommandUnavailable(f"target repository does not exist: {root}")
+    return root
+
+
+def resolve_commit(repo_root: Path, revision: str) -> str:
+    argv = [
+        "git",
+        "-C",
+        str(repo_root),
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        f"{revision}^{{commit}}",
+    ]
+    try:
+        completed = subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CommandUnavailable(f"git rev-parse failed: {exc}") from exc
+    sha = completed.stdout.strip()
+    if completed.returncode != 0 or len(sha) != 40:
+        raise CommandUnavailable(f"cannot resolve base revision {revision!r} to a commit")
+    return sha
+
+
+def run_intake(repo_root: Path, issue: int, gh_repo: str | None) -> IntakeReport:
+    script = repo_root / INTAKE_REL
+    if not script.is_file():
+        return IntakeReport.unavailable(f"target repository has no {INTAKE_REL}")
+    argv = [
+        "python3",
+        "-B",
+        str(script),
+        "--issue",
+        str(issue),
+        "--repo-root",
+        str(repo_root),
+        "--json",
+    ]
+    if gh_repo:
+        argv += ["--repo", gh_repo]
+    try:
+        completed = subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            cwd=str(repo_root),
+            timeout=INTAKE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return IntakeReport.unavailable(f"intake_readiness.py did not complete: {exc}")
+    return IntakeReport.parse(completed.stdout, exit_code=completed.returncode)
+
+
+def acquire_lock(instance: ControllerInstance, wait_seconds: float) -> None:
+    deadline = time.monotonic() + max(wait_seconds, 0.0)
+    while True:
+        try:
+            instance.acquire()
+            return
+        except ControllerInstanceLocked:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(LOCK_POLL_SECONDS)
+
+
+def emit(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False))
+
+
+def unavailable(command: str, reason: str, **extra: object) -> int:
+    payload = {
+        "schema_version": 1,
+        "command": command,
+        "decision": UNAVAILABLE,
+        "exit_code": EXIT_UNAVAILABLE,
+        "reason": reason,
+    }
+    payload.update(extra)
+    emit(payload)
+    return EXIT_UNAVAILABLE
+
+
+def ensure_controller_worktree(
+    store: ControlStore, result: AdmissionResult, repo_root: Path, worktree_root: Path
+) -> str | None:
+    """Create (or resume) the controller-owned worktree; return an error or None."""
+    claim = result.claim
+    if claim is None:
+        return None
+    if store.worktree_facts(claim.id).path is not None:
+        return None
+    manager = WorktreeManager(store, checkout_root=repo_root, worktree_root=worktree_root)
+    try:
+        manager.create(claim.id)
+    except ControlPlaneError as exc:
+        return f"controller worktree creation failed: {exc}"
+    return None
+
+
+def command_admit(args: argparse.Namespace) -> int:
+    try:
+        repo_root = repository_root(args.repo_root)
+        state = state_root(args.state_dir)
+        ref = ExternalRef(args.frontdesk, args.external_ref)
+        worktree_root: Path | None = None
+        worktree_path: str | None = None
+        if args.workspace == WORKSPACE_CONTROLLER:
+            if not args.worktree_root:
+                raise CommandUnavailable("--workspace controller needs --worktree-root")
+            worktree_root = Path(args.worktree_root).expanduser().resolve()
+            if not worktree_root.is_dir():
+                raise CommandUnavailable(f"worktree root does not exist: {worktree_root}")
+            worktree_path = str(worktree_root / admission_ids(ref, args.issue).work_item_id)
+        elif args.worktree_root:
+            raise CommandUnavailable("--worktree-root only applies to --workspace controller")
+        base_sha = args.base_sha or resolve_commit(repo_root, args.base_ref)
+        request = AdmissionRequest(
+            ref=ref,
+            issue_number=args.issue,
+            base_sha=base_sha,
+            agent_id=args.agent_id or args.frontdesk,
+            workspace=args.workspace,
+            worktree_path=worktree_path,
+            lease_seconds=args.lease_seconds,
+            requested_by=args.requested_by,
+        )
+        database = database_path(state, repo_root)
+        database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except (CommandUnavailable, ControlPlaneError, OSError) as exc:
+        return unavailable("admit", str(exc))
+
+    instance = ControllerInstance(database, checkout_root=repo_root)
+    try:
+        acquire_lock(instance, args.lock_wait_seconds)
+    except ControllerInstanceLocked as exc:
+        return unavailable("admit", f"controller lock is busy: {exc}")
+    try:
+        with ControlStore(database, checkout_root=repo_root) as store:
+            store.migrate()
+            result = admit(
+                store,
+                request,
+                intake=lambda: run_intake(repo_root, args.issue, args.gh_repo),
+            )
+            payload = result.as_dict()
+            if (
+                worktree_root is not None
+                and result.claim is not None
+                and result.exit_code == 0
+            ):
+                error = ensure_controller_worktree(store, result, repo_root, worktree_root)
+                if error is not None:
+                    payload.update(
+                        decision=UNAVAILABLE,
+                        exit_code=EXIT_UNAVAILABLE,
+                        reason=error
+                        + "; the claim stays active, re-run admit to resume or settle it",
+                        delivery_fragment=None,
+                    )
+                else:
+                    payload["worktree"] = worktree_path
+    except (ControlPlaneError, OSError) as exc:
+        return unavailable("admit", f"control store error: {exc}")
+    finally:
+        instance.release()
+    emit(payload)
+    return int(payload["exit_code"])
+
+
+def command_status(args: argparse.Namespace) -> int:
+    try:
+        repo_root = repository_root(args.repo_root)
+        database = database_path(state_root(args.state_dir), repo_root)
+    except CommandUnavailable as exc:
+        return unavailable("status", str(exc))
+    admissions: list[dict] = []
+    if database.exists():
+        try:
+            with ControlStore(database, checkout_root=repo_root) as store:
+                admissions = list_admissions(store)
+        except (ControlPlaneError, OSError) as exc:
+            return unavailable("status", f"control store error: {exc}")
+    if args.active:
+        admissions = [
+            entry
+            for entry in admissions
+            if any(claim["state"] == "active" for claim in entry["claims"])
+        ]
+    emit(
+        {
+            "schema_version": 1,
+            "command": "status",
+            "repository": str(repo_root),
+            "database": str(database),
+            "admissions": admissions,
+        }
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--repo-root", default=".", help="target repository checkout")
+        command.add_argument(
+            "--state-dir",
+            help=f"control state directory (default ${STATE_ENV} or {DEFAULT_STATE_DIR})",
+        )
+
+    admit_parser = sub.add_parser("admit", help="admit one front desk ticket")
+    common(admit_parser)
+    admit_parser.add_argument("--issue", type=int, required=True, help="Change Issue number")
+    admit_parser.add_argument("--frontdesk", required=True, help="front desk name, e.g. dsh")
+    admit_parser.add_argument(
+        "--external-ref", required=True, help="the front desk's ticket identifier"
+    )
+    admit_parser.add_argument(
+        "--agent-id", help="branch prefix of the coding agent (default: --frontdesk)"
+    )
+    admit_parser.add_argument("--requested-by", help="GitHub login that asked for the work")
+    base = admit_parser.add_mutually_exclusive_group()
+    base.add_argument("--base-ref", default="origin/main", help="base revision (default origin/main)")
+    base.add_argument("--base-sha", help="full base commit SHA, instead of --base-ref")
+    admit_parser.add_argument("--gh-repo", help="OWNER/NAME passed to intake_readiness.py")
+    admit_parser.add_argument(
+        "--workspace",
+        choices=WORKSPACE_MODES,
+        default=WORKSPACE_EXTERNAL,
+        help="who owns the working directory (default external: the front desk)",
+    )
+    admit_parser.add_argument(
+        "--worktree-root", help="controller workspace mode: directory for claim worktrees"
+    )
+    admit_parser.add_argument(
+        "--lease-seconds", type=int, default=DEFAULT_LEASE_SECONDS, help="claim lease"
+    )
+    admit_parser.add_argument(
+        "--lock-wait-seconds", type=float, default=120.0, help="bounded wait for the lock"
+    )
+    admit_parser.set_defaults(handler=command_admit)
+
+    status_parser = sub.add_parser("status", help="list front desk admissions (read-only)")
+    common(status_parser)
+    status_parser.add_argument(
+        "--active", action="store_true", help="only admissions with an active claim"
+    )
+    status_parser.set_defaults(handler=command_status)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.handler(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
