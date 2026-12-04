@@ -344,6 +344,22 @@
         "R2",
         "R3"
       ]
+    },
+    {
+      "id": "frontdesk-tests",
+      "description": "External front desk admission (ADR-016): intake report mapped onto ADMITTED/NOT_ADMITTED/UNAVAILABLE/NEEDS_HUMAN with fixed exit codes, R0/R1 pilot ceiling, zero writes on refusal, ticket-keyed idempotent replay without re-running intake, resumption after an interrupted admission, one active front desk claim per Issue, bounded wait on a busy controller lock, controller-owned worktree mode, and verification-surface path classification with case and ancestor variants.",
+      "command": [
+        "python3",
+        "-B",
+        "tests/run_frontdesk_tests.py"
+      ],
+      "timeout_seconds": 300,
+      "max_output_bytes": 65536,
+      "required_for": [
+        "R1",
+        "R2",
+        "R3"
+      ]
     }
   ]
 }
