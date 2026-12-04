@@ -132,6 +132,7 @@ from .store import (
 from .worktrees import (
     GIT_ENVIRONMENT,
     WORKTREE_STATUSES,
+    VerificationWorktree,
     WorktreeHandle,
     WorktreeManager,
     WorktreeStatus,
@@ -259,6 +260,7 @@ __all__ = [
     "UnsafeWorktreePath",
     "GIT_ENVIRONMENT",
     "WORKTREE_STATUSES",
+    "VerificationWorktree",
     "WorktreeConflict",
     "WorktreeDrifted",
     "WorktreeFactCommitUncertain",
