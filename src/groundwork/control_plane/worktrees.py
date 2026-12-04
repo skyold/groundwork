@@ -59,8 +59,13 @@ head written by an external front desk -- in a directory this manager owns:
 * the target commit must already be present locally and must descend from the
   claim's recorded base SHA; this module never fetches, so obtaining the commit
   is the caller's step and a missing commit is refused, not fetched;
-* its path is derived from the claim and the target SHA under the `verify/`
-  directory of the registered root, so a crashed gate finds the same path again;
+* every attempt gets its own path under the `verify/` directory of the
+  registered root, derived from the claim, the target SHA and a random attempt
+  token; removal needs that token, so one gate cannot remove another's
+  directory, and Claim worktrees may never be placed in `verify/`;
+* an intent record is written beside the path before Git runs, so a checkout
+  that was killed (leaving Git's "initializing" lock) or a crash before the
+  marker stays discoverable and removable, and never blocks a new attempt;
 * the same repository, configuration, filter and partial-clone refusals apply
   to the checkout and to the target tree before any checkout;
 * it carries its own ownership marker, whose shape can never match a Claim
@@ -69,7 +74,8 @@ head written by an external front desk -- in a directory this manager owns:
   verification run that leaves anything behind keeps the directory for
   inspection;
 * it holds no work and appends no event: the gate records the verification
-  outcome itself, and the marker plus the derived path are the recovery facts.
+  outcome itself, and the intent records plus the markers are the recovery
+  facts (`verification_attempts`).
 """
 
 from __future__ import annotations
@@ -78,6 +84,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -139,6 +146,12 @@ GIT_PREFIX_ARGUMENTS: tuple[str, ...] = (
     "core.attributesFile=/dev/null",
     "-c",
     "submodule.recurse=false",
+    # An untrusted tree is checked out: keep Git's refusal of names that a
+    # case-folding or NTFS-like filesystem would treat as `.git`.
+    "-c",
+    "core.protectHFS=true",
+    "-c",
+    "core.protectNTFS=true",
 )
 
 #: Status arguments that also report ignored files, so a removal cannot delete
@@ -193,6 +206,18 @@ _FILTER_ATTRIBUTE = re.compile(r"(?m)(?:^|\s)filter(?:=|[ \t]|$)")
 _OWNER_FILE = "3t-worktree-owner"
 _VERIFICATION_DIRECTORY = "verify"
 _VERIFICATION_KIND = "verification"
+_INTENT_KIND = "verification-intent"
+_INTENT_SUFFIX = ".intent"
+_ATTEMPT_BYTES = 6
+_ATTEMPT_TOKEN = re.compile(r"[0-9a-f]{12}")
+_ATTEMPT_NAME = re.compile(
+    r"(?P<claim>[0-9a-f]{16})-(?P<sha>[0-9a-f]{40})-(?P<attempt>[0-9a-f]{12})"
+)
+#: The lock reason `git worktree add` writes while it is still checking out
+#: (LC_ALL=C keeps it untranslated).  Only this lock may be lifted, and only
+#: for an attempt whose creation intent matches and that carries no marker.
+_GIT_INITIALIZING_LOCK = "initializing"
+_UNREGISTERED = object()
 _DETACHED = "HEAD"
 
 
@@ -209,11 +234,12 @@ class WorktreeHandle:
 
 @dataclass(frozen=True)
 class VerificationWorktree:
-    """A detached worktree at one fixed candidate SHA, owned by this manager."""
+    """One verification attempt: a detached worktree at a fixed candidate SHA."""
 
     claim_id: str
     target_sha: str
     path: str
+    attempt: str
 
 
 @dataclass(frozen=True)
@@ -300,6 +326,11 @@ class WorktreeManager:
             )
         recorded = claim.worktree
         target = self._checked_path(recorded)
+        verification_root = self._root / _VERIFICATION_DIRECTORY
+        if target == verification_root or verification_root in target.parents:
+            raise UnsafeWorktreePath(
+                "a claim worktree must not live in the verification directory"
+            )
         facts = self._store.worktree_facts(claim_id)
         if facts.path is not None:
             raise WorktreeConflict(f"claim {claim_id} already recorded a worktree")
@@ -642,8 +673,11 @@ class WorktreeManager:
 
         The commit must already exist locally and descend from the claim's
         recorded base SHA.  Nothing is fetched, no branch is created and no
-        event is appended; a failure after the checkout removes only the
-        directory this call added.
+        event is appended.  Every call is a new attempt with its own path; an
+        intent record is written before Git runs, so a killed or crashed
+        checkout stays discoverable through `verification_attempts` and never
+        blocks the next attempt.  A validation failure after the checkout
+        removes only the directory this call added.
         """
         if _FULL_SHA.fullmatch(target_sha) is None:
             raise WorktreeDrifted(
@@ -684,11 +718,15 @@ class WorktreeManager:
                 f"target {target} does not descend from the claim base {recorded_base}"
             )
         self._assert_no_filter_attributes(target)
-        path = self._verification_path(claim_id, target, create_parent=True)
+        attempt = secrets.token_hex(_ATTEMPT_BYTES)
+        path = self._verification_path(claim_id, target, attempt, create_parent=True)
         if os.path.lexists(path):
-            raise WorktreeConflict(
-                f"verification path {path} already exists; remove it first"
-            )
+            raise WorktreeConflict(f"verification path {path} already exists")
+        intent = self._write_verification_intent(
+            path, claim_id=claim_id, target_sha=target, attempt=attempt
+        )
+        # A failed or killed add keeps the intent: whatever Git left behind is
+        # then recoverable through remove_verification with this attempt.
         self._run_command(
             ["worktree", "add", "-q", "--detach", str(path), target], cwd=self._checkout
         )
@@ -702,40 +740,104 @@ class WorktreeManager:
                     f"the verification worktree is at {actual} on {actual_branch},"
                     f" not detached at {target}"
                 )
-            self._write_verification_owner(path, claim_id=claim_id, target_sha=target)
+            self._write_verification_owner(
+                path, claim_id=claim_id, target_sha=target, attempt=attempt
+            )
             ready = True
         finally:
             if not ready:
                 self._discard_created(path)
-        return VerificationWorktree(claim_id=claim_id, target_sha=target, path=str(path))
+                if not os.path.lexists(path) and not self._worktree_registered(path):
+                    self._unlink_intent(intent)
+        return VerificationWorktree(
+            claim_id=claim_id, target_sha=target, path=str(path), attempt=attempt
+        )
 
-    def remove_verification(self, claim_id: str, target_sha: str) -> bool:
-        """Remove a verification worktree; False means none existed.
+    def verification_attempts(self, claim_id: str) -> list[VerificationWorktree]:
+        """List the recorded verification attempts of one claim, oldest name first.
 
-        The claim may already be released.  Removal never forces: the marker,
-        the detached target HEAD and a clean status (ignored files included)
-        are all required, otherwise the directory is kept for inspection.
+        Intent records are the recovery facts: an attempt whose checkout was
+        killed or whose process crashed is listed even without a marker.
+        """
+        parent = self._verification_parent(create=False)
+        if parent is None:
+            return []
+        prefix = self._claim_digest(claim_id) + "-"
+        found: list[VerificationWorktree] = []
+        for entry in sorted(parent.iterdir()):
+            name = entry.name
+            if not (name.startswith(prefix) and name.endswith(_INTENT_SUFFIX)):
+                continue
+            match = _ATTEMPT_NAME.fullmatch(name[: -len(_INTENT_SUFFIX)])
+            if match is None or match.group("claim") + "-" != prefix:
+                continue
+            record = self._read_verification_intent(entry)
+            expected = self._verification_marker(
+                claim_id=claim_id,
+                target_sha=match.group("sha"),
+                attempt=match.group("attempt"),
+                kind=_INTENT_KIND,
+            )
+            if record != expected:
+                continue
+            found.append(
+                VerificationWorktree(
+                    claim_id=claim_id,
+                    target_sha=match.group("sha"),
+                    path=str(parent / name[: -len(_INTENT_SUFFIX)]),
+                    attempt=match.group("attempt"),
+                )
+            )
+        return found
+
+    def remove_verification(
+        self, claim_id: str, target_sha: str, attempt: str
+    ) -> bool:
+        """Remove one verification attempt; False means its worktree is gone.
+
+        The claim may already be released.  Removal never forces: ownership
+        (the marker, or for an interrupted creation the matching intent), the
+        detached target HEAD and a clean status (ignored files included) are
+        all required, otherwise the directory is kept for inspection.  Only
+        Git's own "initializing" lock left by an interrupted add is lifted.
         """
         if _FULL_SHA.fullmatch(target_sha) is None:
             raise WorktreeDrifted(
                 "the target must be a full lowercase 40-character commit SHA"
             )
+        if _ATTEMPT_TOKEN.fullmatch(attempt) is None:
+            raise WorktreeConflict("the attempt must be the token create_verification returned")
         self._store.get_claim(claim_id)
-        path = self._verification_path(claim_id, target_sha, create_parent=False)
+        path = self._verification_path(claim_id, target_sha, attempt, create_parent=False)
+        intent = path.with_name(path.name + _INTENT_SUFFIX)
+        intent_matches = self._read_verification_intent(intent) == self._verification_marker(
+            claim_id=claim_id, target_sha=target_sha, attempt=attempt, kind=_INTENT_KIND
+        )
         if not os.path.lexists(path):
             if self._worktree_registered(path):
                 raise WorktreeConflict(
                     f"git still registers {path} although it is absent;"
                     " reconcile it explicitly"
                 )
+            if intent_matches:
+                self._unlink_intent(intent)
             return False
         if path.is_symlink() or not path.is_dir():
             raise UnsafeWorktreePath("the verification path is not a real directory")
-        if not self._verification_owner_matches(
-            path, claim_id=claim_id, target_sha=target_sha
-        ):
+        marked = self._verification_owner_matches(
+            path, claim_id=claim_id, target_sha=target_sha, attempt=attempt
+        )
+        if not marked and not intent_matches:
             raise WorktreeConflict(
-                "the verification path lacks the verification ownership marker"
+                "the verification path carries neither the verification ownership"
+                " marker nor a matching creation intent"
+            )
+        lock = self._worktree_lock(path)
+        if lock is _UNREGISTERED:
+            raise WorktreeConflict(f"git does not register {path} as a worktree")
+        if lock is not None and (marked or lock != _GIT_INITIALIZING_LOCK):
+            raise WorktreeConflict(
+                f"the verification worktree is locked ({lock!r}); reconcile it explicitly"
             )
         self._assert_not_partial_clone(path)
         actual = self._commit(path, "HEAD")
@@ -753,14 +855,20 @@ class WorktreeManager:
                 f"the verification worktree has {len(pending.splitlines())}"
                 " pending path(s); it is kept for inspection"
             )
+        if lock is not None:
+            self._run_command(["worktree", "unlock", str(path)], cwd=self._checkout)
         self._run_command(["worktree", "remove", str(path)], cwd=self._checkout)
+        if intent_matches:
+            self._unlink_intent(intent)
         return True
 
-    def _verification_path(
-        self, claim_id: str, target_sha: str, *, create_parent: bool
-    ) -> Path:
+    @staticmethod
+    def _claim_digest(claim_id: str) -> str:
+        return hashlib.sha256(claim_id.encode("utf-8")).hexdigest()[:16]
+
+    def _verification_parent(self, *, create: bool) -> Path | None:
         parent = self._root / _VERIFICATION_DIRECTORY
-        if create_parent and not os.path.lexists(parent):
+        if create and not os.path.lexists(parent):
             try:
                 parent.mkdir()
             except FileExistsError:
@@ -769,29 +877,112 @@ class WorktreeManager:
                 raise ControlPlaneError(
                     f"cannot create the verification directory: {exc}"
                 ) from exc
-        if os.path.lexists(parent) and (parent.is_symlink() or not parent.is_dir()):
+        if not os.path.lexists(parent):
+            return None
+        if parent.is_symlink() or not parent.is_dir():
             raise UnsafeWorktreePath(
                 "the verification directory must be a real directory"
             )
-        claim_digest = hashlib.sha256(claim_id.encode("utf-8")).hexdigest()[:16]
-        return self._checked_path(str(parent / f"{claim_digest}-{target_sha}"))
+        return parent
+
+    def _verification_path(
+        self, claim_id: str, target_sha: str, attempt: str, *, create_parent: bool
+    ) -> Path:
+        parent = self._verification_parent(create=create_parent)
+        if parent is None:
+            parent = self._root / _VERIFICATION_DIRECTORY
+        name = f"{self._claim_digest(claim_id)}-{target_sha}-{attempt}"
+        return self._checked_path(str(parent / name))
 
     def _commit_present(self, sha: str) -> bool:
         """Whether the commit exists locally; any lookup error counts as absent."""
         completed = self._invoke(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=self._checkout)
         return completed.returncode == 0
 
-    def _verification_marker(self, *, claim_id: str, target_sha: str) -> dict[str, str]:
+    def _worktree_lock(self, path: Path) -> str | None | object:
+        """Return Git's lock reason for path, None when unlocked, or _UNREGISTERED."""
+        listing = self._run_command(
+            ["worktree", "list", "--porcelain", "-z"], cwd=self._checkout
+        )
+        current: Path | None = None
+        lock: str | None = None
+        found = False
+        for field in listing.split("\x00") + [""]:
+            if field.startswith("worktree "):
+                current = Path(field[len("worktree "):]).resolve()
+                lock = None
+            elif field == "locked" or field.startswith("locked "):
+                lock = field[len("locked "):] if field.startswith("locked ") else ""
+            elif field == "":
+                if current == path:
+                    found = True
+                    break
+                current = None
+        if not found:
+            return _UNREGISTERED
+        return lock
+
+    def _verification_marker(
+        self,
+        *,
+        claim_id: str,
+        target_sha: str,
+        attempt: str,
+        kind: str = _VERIFICATION_KIND,
+    ) -> dict[str, str]:
         return {
-            "kind": _VERIFICATION_KIND,
+            "kind": kind,
             "claim_id": claim_id,
             "target_sha": target_sha,
+            "attempt": attempt,
         }
 
+    def _write_verification_intent(
+        self, path: Path, *, claim_id: str, target_sha: str, attempt: str
+    ) -> Path:
+        intent = path.with_name(path.name + _INTENT_SUFFIX)
+        record = self._verification_marker(
+            claim_id=claim_id, target_sha=target_sha, attempt=attempt, kind=_INTENT_KIND
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(intent, flags, 0o600)
+        except OSError as exc:
+            raise ControlPlaneError(
+                f"cannot record the verification intent: {exc}"
+            ) from exc
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True))
+        return intent
+
+    def _read_verification_intent(self, intent: Path) -> dict[str, str] | None:
+        try:
+            descriptor = os.open(intent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return None
+        try:
+            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+                record = json.loads(handle.read(4096))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        return record if isinstance(record, dict) else None
+
+    def _unlink_intent(self, intent: Path) -> None:
+        try:
+            intent.unlink()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ControlPlaneError(
+                f"cannot retire the verification intent {intent.name}: {exc}"
+            ) from exc
+
     def _write_verification_owner(
-        self, path: Path, *, claim_id: str, target_sha: str
+        self, path: Path, *, claim_id: str, target_sha: str, attempt: str
     ) -> None:
-        marker = self._verification_marker(claim_id=claim_id, target_sha=target_sha)
+        marker = self._verification_marker(
+            claim_id=claim_id, target_sha=target_sha, attempt=attempt
+        )
         try:
             self._owner_path(path).write_text(
                 json.dumps(marker, sort_keys=True), encoding="utf-8"
@@ -802,7 +993,7 @@ class WorktreeManager:
             ) from exc
 
     def _verification_owner_matches(
-        self, path: Path, *, claim_id: str, target_sha: str
+        self, path: Path, *, claim_id: str, target_sha: str, attempt: str
     ) -> bool:
         try:
             text = self._owner_path(path).read_text(encoding="utf-8")
@@ -813,7 +1004,7 @@ class WorktreeManager:
         except ValueError:
             return False
         return marker == self._verification_marker(
-            claim_id=claim_id, target_sha=target_sha
+            claim_id=claim_id, target_sha=target_sha, attempt=attempt
         )
 
     # -- validation helpers --------------------------------------------
@@ -859,7 +1050,12 @@ class WorktreeManager:
         )
         for entry in listing.split("\x00"):
             name = entry.strip()
-            if not name or not (name == ".gitattributes" or name.endswith("/.gitattributes")):
+            # Case-insensitive: on a case-folding filesystem `.GITATTRIBUTES`
+            # is read as `.gitattributes` once it is checked out.
+            folded = name.lower()
+            if not name or not (
+                folded == ".gitattributes" or folded.endswith("/.gitattributes")
+            ):
                 continue
             text = self._run_command(
                 ["cat-file", "blob", f"{base}:{name}"], cwd=self._checkout

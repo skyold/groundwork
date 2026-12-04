@@ -1999,9 +1999,9 @@ class WorktreeTestCase(WorktreeFixture):
 class VerificationWorktreeTests(WorktreeFixture):
     """Detached, fixed-SHA verification worktrees for a release gate (ADR-016)."""
 
-    def candidate(self, name: str = "feature.txt") -> str:
+    def candidate(self, name: str = "feature.txt", branch: str = "dsh/5-candidate") -> str:
         """Commit a candidate on a side branch and return to main."""
-        self.git("switch", "-q", "-c", "dsh/5-candidate")
+        self.git("switch", "-q", "-c", branch)
         sha = self.commit(self.checkout, name, "candidate\n", "candidate commit")
         self.git("switch", "-q", "main")
         return sha
@@ -2009,9 +2009,31 @@ class VerificationWorktreeTests(WorktreeFixture):
     def verification_root(self) -> Path:
         return self.worktree_root / "verify"
 
-    def verification_entries(self) -> list[Path]:
+    def verification_dirs(self) -> list[Path]:
         root = self.verification_root()
-        return list(root.iterdir()) if root.is_dir() else []
+        if not root.is_dir():
+            return []
+        return [entry for entry in root.iterdir() if entry.is_dir()]
+
+    def remove(self, handle) -> bool:
+        return self.manager.remove_verification(
+            handle.claim_id, handle.target_sha, handle.attempt
+        )
+
+    def interrupted_add(self, *, lock: bool):
+        """Patch the add so Git checks out but the call fails like a kill."""
+        real = WorktreeManager._run_command
+
+        def run(manager, arguments, *, cwd):
+            if list(arguments[:2]) == ["worktree", "add"]:
+                extra = ["--lock", "--reason", "initializing"] if lock else []
+                real(manager, [*arguments[:2], *extra, *arguments[2:]], cwd=cwd)
+                raise ControlPlaneError("git invocation failed: timed out")
+            return real(manager, arguments, cwd=cwd)
+
+        return mock.patch.object(WorktreeManager, "_run_command", run)
+
+    # -- creation -------------------------------------------------------
 
     def test_create_checks_out_the_target_detached_without_events(self) -> None:
         claim_id = self.claim()
@@ -2021,7 +2043,8 @@ class VerificationWorktreeTests(WorktreeFixture):
         handle = self.manager.create_verification(claim_id, target)
         path = Path(handle.path)
         self.assertEqual(path.parent, self.verification_root().resolve())
-        self.assertTrue(path.name.endswith(target))
+        self.assertRegex(handle.attempt, r"^[0-9a-f]{12}$")
+        self.assertTrue(path.name.endswith(f"{target}-{handle.attempt}"))
         self.assertEqual(handle.target_sha, target)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=path), target)
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD", cwd=path), "HEAD")
@@ -2032,19 +2055,39 @@ class VerificationWorktreeTests(WorktreeFixture):
         marker = json.loads((git_directory / "3t-worktree-owner").read_text("utf-8"))
         self.assertEqual(
             marker,
-            {"kind": "verification", "claim_id": claim_id, "target_sha": target},
+            {
+                "kind": "verification",
+                "claim_id": claim_id,
+                "target_sha": target,
+                "attempt": handle.attempt,
+            },
         )
+        self.assertEqual(self.manager.verification_attempts(claim_id), [handle])
 
-    def test_remove_deletes_a_clean_worktree_and_reports_absence(self) -> None:
+    def test_each_call_is_an_independent_attempt(self) -> None:
         claim_id = self.claim()
         target = self.candidate()
-        path = Path(self.manager.create_verification(claim_id, target).path)
-        self.assertTrue(self.manager.remove_verification(claim_id, target))
-        self.assertFalse(os.path.lexists(path))
-        self.assertFalse(self.manager.remove_verification(claim_id, target))
-        # The same candidate can be verified again after a removal.
-        again = self.manager.create_verification(claim_id, target)
-        self.assertEqual(again.path, str(path))
+        first = self.manager.create_verification(claim_id, target)
+        second = self.manager.create_verification(claim_id, target)
+        self.assertNotEqual(first.path, second.path)
+        self.assertEqual(
+            sorted(a.attempt for a in self.manager.verification_attempts(claim_id)),
+            sorted([first.attempt, second.attempt]),
+        )
+        # One gate's removal never touches the other's directory.
+        self.assertTrue(self.remove(first))
+        self.assertTrue(Path(second.path).is_dir())
+        self.assertEqual(self.manager.verification_attempts(claim_id), [second])
+
+    def test_remove_deletes_a_clean_worktree_and_its_intent(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        handle = self.manager.create_verification(claim_id, target)
+        self.assertTrue(self.remove(handle))
+        self.assertFalse(os.path.lexists(handle.path))
+        self.assertEqual(self.manager.verification_attempts(claim_id), [])
+        self.assertEqual(list(self.verification_root().iterdir()), [])
+        self.assertFalse(self.remove(handle))
 
     def test_the_base_sha_itself_is_a_valid_target(self) -> None:
         claim_id = self.claim()
@@ -2065,7 +2108,15 @@ class VerificationWorktreeTests(WorktreeFixture):
                 with self.assertRaises(WorktreeDrifted):
                     self.manager.create_verification(claim_id, value)
                 with self.assertRaises(WorktreeDrifted):
-                    self.manager.remove_verification(claim_id, value)
+                    self.manager.remove_verification(claim_id, value, "0" * 12)
+
+    def test_an_attempt_must_be_a_token(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        for value in ("", "../escape", "ABCDEF012345", "0" * 11, "0" * 13):
+            with self.subTest(value=value):
+                with self.assertRaises(WorktreeConflict):
+                    self.manager.remove_verification(claim_id, target, value)
 
     def test_a_target_must_descend_from_the_claim_base(self) -> None:
         claim_id = self.claim()
@@ -2074,7 +2125,8 @@ class VerificationWorktreeTests(WorktreeFixture):
         self.git("switch", "-q", "main")
         with self.assertRaises(WorktreeDrifted):
             self.manager.create_verification(claim_id, unrelated)
-        self.assertEqual(self.verification_entries(), [])
+        self.assertEqual(self.verification_dirs(), [])
+        self.assertEqual(self.manager.verification_attempts(claim_id), [])
 
     def test_verification_needs_an_active_live_claim(self) -> None:
         claim_id = self.claim()
@@ -2097,88 +2149,171 @@ class VerificationWorktreeTests(WorktreeFixture):
 
     def test_removal_is_allowed_after_the_claim_is_released(self) -> None:
         claim_id = self.claim()
-        target = self.candidate()
-        self.manager.create_verification(claim_id, target)
+        handle = self.manager.create_verification(claim_id, self.candidate())
         self.store.release_claim(claim_id, run_id="run-35", reason="settled")
-        self.assertTrue(self.manager.remove_verification(claim_id, target))
+        self.assertTrue(self.remove(handle))
 
-    def test_an_existing_path_is_refused(self) -> None:
-        claim_id = self.claim()
-        target = self.candidate()
-        handle = self.manager.create_verification(claim_id, target)
-        with self.assertRaises(WorktreeConflict):
-            self.manager.create_verification(claim_id, target)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=Path(handle.path)), target)
+    # -- removal safety -------------------------------------------------
 
     def test_removal_keeps_untracked_and_ignored_leftovers(self) -> None:
         claim_id = self.claim()
         self.git("switch", "-q", "-c", "dsh/5-ignore")
         target = self.commit(self.checkout, ".gitignore", "build/\n", "ignore build")
         self.git("switch", "-q", "main")
-        path = Path(self.manager.create_verification(claim_id, target).path)
+        handle = self.manager.create_verification(claim_id, target)
+        path = Path(handle.path)
         for leftover in (path / "notes.txt", path / "build" / "artifact.bin"):
             with self.subTest(leftover=leftover.name):
                 leftover.parent.mkdir(exist_ok=True)
                 leftover.write_text("left behind\n", encoding="utf-8")
                 with self.assertRaises(WorktreeNotClean):
-                    self.manager.remove_verification(claim_id, target)
+                    self.remove(handle)
                 self.assertTrue(leftover.exists())
                 leftover.unlink()
         (path / "build").rmdir()
-        self.assertTrue(self.manager.remove_verification(claim_id, target))
+        self.assertTrue(self.remove(handle))
 
     def test_removal_refuses_a_moved_head(self) -> None:
         claim_id = self.claim()
-        target = self.candidate()
-        path = Path(self.manager.create_verification(claim_id, target).path)
+        handle = self.manager.create_verification(claim_id, self.candidate())
+        path = Path(handle.path)
         self.git("checkout", "-q", "--detach", self.base_sha, cwd=path)
         with self.assertRaises(WorktreeDrifted):
-            self.manager.remove_verification(claim_id, target)
+            self.remove(handle)
         self.assertTrue(path.exists())
         self.git("checkout", "-q", "dsh/5-candidate", cwd=path)
         with self.assertRaises(WorktreeDrifted):
-            self.manager.remove_verification(claim_id, target)
+            self.remove(handle)
         self.assertTrue(path.exists())
 
-    def test_removal_refuses_a_worktree_without_the_verification_marker(self) -> None:
+    def test_removal_refuses_without_marker_or_intent(self) -> None:
         claim_id = self.claim()
-        target = self.candidate()
-        path = Path(self.manager.create_verification(claim_id, target).path)
+        handle = self.manager.create_verification(claim_id, self.candidate())
+        path = Path(handle.path)
         git_directory = Path(self.git("rev-parse", "--absolute-git-dir", cwd=path))
         owner = git_directory / "3t-worktree-owner"
+        intent = path.with_name(path.name + ".intent")
+        intent.unlink()
         # A Claim worktree marker never authorizes a verification removal.
         owner.write_text(
             json.dumps(
-                {"claim_id": claim_id, "branch": "HEAD", "base_sha": target},
+                {"claim_id": claim_id, "branch": "HEAD", "base_sha": handle.target_sha},
                 sort_keys=True,
             ),
             encoding="utf-8",
         )
         with self.assertRaises(WorktreeConflict):
-            self.manager.remove_verification(claim_id, target)
+            self.remove(handle)
         owner.unlink()
         with self.assertRaises(WorktreeConflict):
-            self.manager.remove_verification(claim_id, target)
+            self.remove(handle)
         self.assertTrue(path.exists())
 
-    def test_another_claim_cannot_remove_the_worktree(self) -> None:
+    def test_a_marked_worktree_with_a_user_lock_is_kept(self) -> None:
+        claim_id = self.claim()
+        handle = self.manager.create_verification(claim_id, self.candidate())
+        self.git("worktree", "lock", "--reason", "initializing", handle.path)
+        with self.assertRaises(WorktreeConflict):
+            self.remove(handle)
+        self.assertTrue(Path(handle.path).is_dir())
+
+    def test_another_claim_or_attempt_cannot_remove_the_worktree(self) -> None:
         claim_id = self.claim()
         other = self.claim(item_id="wi-2", branch="codex/35-other", run_id="run-other")
+        handle = self.manager.create_verification(claim_id, self.candidate())
+        self.assertFalse(
+            self.manager.remove_verification(other, handle.target_sha, handle.attempt)
+        )
+        self.assertFalse(
+            self.manager.remove_verification(claim_id, handle.target_sha, "0" * 12)
+        )
+        self.assertTrue(Path(handle.path).is_dir())
+        self.assertEqual(self.manager.verification_attempts(other), [])
+
+    # -- interrupted creation -------------------------------------------
+
+    def test_a_killed_checkout_is_recoverable_and_does_not_block(self) -> None:
+        claim_id = self.claim()
         target = self.candidate()
-        path = Path(self.manager.create_verification(claim_id, target).path)
-        self.assertFalse(self.manager.remove_verification(other, target))
-        self.assertTrue(path.exists())
+        with self.interrupted_add(lock=True):
+            with self.assertRaises(ControlPlaneError):
+                self.manager.create_verification(claim_id, target)
+        [left] = self.manager.verification_attempts(claim_id)
+        self.assertTrue(Path(left.path).is_dir())
+        # A new attempt is not blocked by the leftover.
+        fresh = self.manager.create_verification(claim_id, target)
+        self.assertNotEqual(fresh.path, left.path)
+        # The leftover carries Git's initializing lock and no marker; its
+        # intent proves ownership, so the lock is lifted and it is removed.
+        self.assertTrue(self.remove(left))
+        self.assertFalse(os.path.lexists(left.path))
+        self.assertEqual(self.manager.verification_attempts(claim_id), [fresh])
+
+    def test_a_partial_killed_checkout_is_kept_for_inspection(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        with self.interrupted_add(lock=True):
+            with self.assertRaises(ControlPlaneError):
+                self.manager.create_verification(claim_id, target)
+        [left] = self.manager.verification_attempts(claim_id)
+        (Path(left.path) / "feature.txt").unlink()
+        with self.assertRaises(WorktreeNotClean):
+            self.remove(left)
+        self.assertTrue(Path(left.path).is_dir())
+        self.assertEqual(self.manager.verification_attempts(claim_id), [left])
+
+    def test_a_crash_before_the_marker_is_recoverable(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        with self.interrupted_add(lock=False):
+            with self.assertRaises(ControlPlaneError):
+                self.manager.create_verification(claim_id, target)
+        [left] = self.manager.verification_attempts(claim_id)
+        self.assertTrue(self.remove(left))
+        self.assertEqual(self.manager.verification_attempts(claim_id), [])
+
+    def test_a_vanished_attempt_retires_its_intent(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        with self.interrupted_add(lock=False):
+            with self.assertRaises(ControlPlaneError):
+                self.manager.create_verification(claim_id, target)
+        [left] = self.manager.verification_attempts(claim_id)
+        self.git("worktree", "remove", left.path)
+        self.assertFalse(self.remove(left))
+        self.assertEqual(self.manager.verification_attempts(claim_id), [])
+
+    def test_a_failed_validation_after_checkout_removes_only_that_worktree(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        claim_worktree = self.manager.create(claim_id)
+        with mock.patch.object(
+            WorktreeManager,
+            "_write_verification_owner",
+            side_effect=ControlPlaneError("injected marker failure"),
+        ):
+            with self.assertRaises(ControlPlaneError):
+                self.manager.create_verification(claim_id, target)
+        self.assertEqual(self.verification_dirs(), [])
+        self.assertEqual(self.manager.verification_attempts(claim_id), [])
+        self.assertEqual(self.manager.verify(claim_id).status, "active")
+        self.assertTrue(Path(claim_worktree.path).is_dir())
+
+    # -- untrusted repository and tree ----------------------------------
 
     def test_a_filter_in_the_target_tree_is_refused_before_checkout(self) -> None:
         claim_id = self.claim()
-        self.git("switch", "-q", "-c", "dsh/5-filter")
-        target = self.commit(
-            self.checkout, ".gitattributes", "*.txt filter=evil\n", "attributes"
-        )
-        self.git("switch", "-q", "main")
-        with self.assertRaises(WorktreeConflict):
-            self.manager.create_verification(claim_id, target)
-        self.assertEqual(self.verification_entries(), [])
+        for index, name in enumerate((".gitattributes", "sub/.GitAttributes")):
+            with self.subTest(name=name):
+                self.git("switch", "-q", "-c", f"dsh/5-filter-{index}")
+                (self.checkout / "sub").mkdir(exist_ok=True)
+                target = self.commit(
+                    self.checkout, name, "*.txt filter=evil\n", "attributes"
+                )
+                self.git("switch", "-q", "main")
+                with self.assertRaises(WorktreeConflict):
+                    self.manager.create_verification(claim_id, target)
+        self.assertEqual(self.verification_dirs(), [])
 
     def test_a_filter_configuration_never_runs(self) -> None:
         marker = self.root / "filter-ran"
@@ -2198,7 +2333,7 @@ class VerificationWorktreeTests(WorktreeFixture):
         hook.write_text("#!/bin/sh\ntouch \"" + str(marker) + "\"\n", encoding="utf-8")
         claim_id = self.claim()
         # The fixture's own git commands do not neutralize hooks, so the
-        # candidate is committed before the hook is installed.
+        # candidate is committed before the hook is made executable.
         target = self.candidate()
         hook.chmod(0o755)
         self.manager.create_verification(claim_id, target)
@@ -2211,22 +2346,24 @@ class VerificationWorktreeTests(WorktreeFixture):
         claim_id = self.claim()
         with self.assertRaises(UnsafeWorktreePath):
             self.manager.create_verification(claim_id, self.candidate())
+        with self.assertRaises(UnsafeWorktreePath):
+            self.manager.verification_attempts(claim_id)
         self.assertEqual(list(outside.iterdir()), [])
 
-    def test_a_failed_validation_after_checkout_removes_only_that_worktree(self) -> None:
-        claim_id = self.claim()
-        target = self.candidate()
-        claim_worktree = self.manager.create(claim_id)
-        with mock.patch.object(
-            WorktreeManager,
-            "_write_verification_owner",
-            side_effect=ControlPlaneError("injected marker failure"),
+    def test_a_claim_worktree_cannot_live_in_the_verification_directory(self) -> None:
+        for index, target in enumerate(
+            (self.verification_root(), self.verification_root() / "x" / "sub")
         ):
-            with self.assertRaises(ControlPlaneError):
-                self.manager.create_verification(claim_id, target)
-        self.assertEqual(self.verification_entries(), [])
-        self.assertEqual(self.manager.verify(claim_id).status, "active")
-        self.assertTrue(Path(claim_worktree.path).is_dir())
+            with self.subTest(target=str(target)):
+                claim_id = self.claim(
+                    item_id=f"wi-{index + 1}",
+                    branch=f"codex/35-verify-{index}",
+                    worktree=str(target),
+                    run_id=f"run-verify-{index}",
+                )
+                with self.assertRaises(UnsafeWorktreePath):
+                    self.manager.create(claim_id)
+                self.assertFalse(os.path.lexists(target))
 
 
 class WorktreeEvidenceTests(WorktreeTestCase):
@@ -2418,6 +2555,8 @@ class WorktreeBoundaryTests(unittest.TestCase):
         self.assertIn("core.checkStat=default", prefix)
         self.assertIn("core.ignoreStat=false", prefix)
         self.assertIn("diff.ignoreSubmodules=none", prefix)
+        self.assertIn("core.protectHFS=true", prefix)
+        self.assertIn("core.protectNTFS=true", prefix)
         self.assertIn("--ignored=matching", GIT_STATUS_ARGUMENTS)
         self.assertIn("--untracked-files=all", GIT_STATUS_ARGUMENTS)
         self.assertNotIn('"branch", "-D"', self.SOURCE)
