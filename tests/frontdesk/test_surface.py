@@ -75,15 +75,45 @@ class SurfaceTests(unittest.TestCase):
             ],
         }
         paths = manifest_command_paths(manifest)
-        self.assertEqual(paths, ("tests/run_app_tests.py", "tools/lint.py"))
+        self.assertEqual(
+            paths, ("tests/run_app_tests.py", "tools/lint.py", "unittest", "unittest.py")
+        )
         self.assertFalse(touches_verification_surface("tests/run_app_tests.py"))
         changed = verification_surface_changes(
             ["tests/run_app_tests.py", "tests/test_app.py", "Tools/Lint.py"], extra=paths
         )
         self.assertEqual(changed, ("Tools/Lint.py", "tests/run_app_tests.py"))
 
+    def test_manifest_programs_directories_and_modules(self) -> None:
+        manifest = {
+            "checks": [
+                {"command": ["tests/run.sh"]},
+                {"command": ["./check.py", "--strict"]},
+                {"command": ["python3", "-m", "pytest", "tests/unit"]},
+                {"command": ["python3", "-m", "unittest", "discover", "-s", "suite"]},
+                {"command": ["python3", "-m", "pkg.checks"]},
+            ]
+        }
+        extra = manifest_command_paths(manifest)
+        for path in (
+            "tests/run.sh",
+            "check.py",
+            "tests/unit/conftest.py",
+            "suite/test_x.py",
+            "pkg/checks.py",
+            "pkg/checks/__init__.py",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(touches_verification_surface(path, extra=extra))
+        self.assertFalse(touches_verification_surface("src/app.py", extra=extra))
+
     def test_unreadable_manifest_raises(self) -> None:
-        for manifest in ({}, {"checks": "x"}, {"checks": [{"command": "python3 x.py"}]}):
+        for manifest in (
+            {},
+            {"checks": "x"},
+            {"checks": [{"command": "python3 x.py"}]},
+            {"checks": [{"command": []}]},
+        ):
             with self.subTest(manifest=manifest):
                 with self.assertRaises(ValueError):
                     manifest_command_paths(manifest)

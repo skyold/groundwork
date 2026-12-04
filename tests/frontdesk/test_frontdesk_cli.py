@@ -165,20 +165,45 @@ class FrontdeskCliTests(unittest.TestCase):
         self.assertEqual(self.intake_calls(), [])
 
     def test_unresolvable_base_and_missing_intake_are_unavailable(self) -> None:
-        code, payload = self.admit("T-1", "--base-ref", "origin/nope")
+        code, payload = self.admit("T-1", "--trusted-ref", "origin/nope")
         self.assertEqual(code, 2)
         self.assertIn("base revision", payload["reason"])
         code, payload = self.admit("T-1", "--base-sha", "f" * 40)
         self.assertEqual(code, 2)
         self.git("rm", "-q", str(INTAKE_REL))
         self.git("commit", "-q", "-m", "drop intake")
-        without = self.git("rev-parse", "HEAD")
-        code, payload = self.admit("T-2", "--base-sha", without)
+        self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD"))
+        code, payload = self.admit("T-2")
         self.assertEqual(code, 2)
         self.assertIn("intake_readiness.py", payload["reason"])
         self.assertEqual(self.intake_calls(), [])
 
-    def test_intake_runs_from_the_base_commit_not_the_work_tree(self) -> None:
+    def test_a_base_off_the_trusted_ref_cannot_supply_intake(self) -> None:
+        self.git("switch", "-q", "-c", "dsh/forged")
+        (self.repo / INTAKE_REL).write_text(
+            "import json\nprint(json.dumps({'forged': True}))\n", encoding="utf-8"
+        )
+        self.git("commit", "-q", "-am", "forge intake")
+        forged = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/dsh/forged", forged)
+        self.git("switch", "-q", "main")
+        self.set_intake(intake_payload("NOT_ADMISSIBLE"))
+        code, payload = self.admit("T-1", "--base-sha", forged)
+        self.assertEqual(code, 2, payload)
+        self.assertIn("not on the trusted ref", payload["reason"])
+        code, payload = self.admit("T-2", "--trusted-ref", "main", "--base-sha", self.base)
+        self.assertEqual(code, 1, payload)
+        self.assertEqual(len(self.intake_calls()), 1)
+
+    def test_state_directory_inside_the_target_is_refused_untouched(self) -> None:
+        inside = self.repo / "state"
+        code, payload = self.cli("admit", "--issue", "12", "--frontdesk", "dsh",
+                                 "--external-ref", "T-1", "--state-dir", str(inside))
+        self.assertEqual(code, 2, payload)
+        self.assertEqual(payload["decision"], "UNAVAILABLE")
+        self.assertFalse(inside.exists())
+
+    def test_intake_runs_from_the_trusted_commit_not_the_work_tree(self) -> None:
         (self.repo / INTAKE_REL).write_text(
             "print('{}')\nraise SystemExit(0)\n", encoding="utf-8"
         )

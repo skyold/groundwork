@@ -50,11 +50,16 @@ _FILES = tuple(_normalise(entry) for entry in VERIFICATION_SURFACE_FILES)
 
 
 def manifest_command_paths(manifest: Mapping[str, Any]) -> tuple[str, ...]:
-    """Repository-relative program paths named by a verification manifest.
+    """Repository paths a verification manifest may execute or load.
 
-    Every argv element that is not an option and names a file below the
-    repository (it contains a slash or ends in `.py`) is returned. A manifest
-    that cannot be read this way raises ValueError, so the caller fails closed.
+    Deliberately over-inclusive, because a missed entry lets a pull request
+    rewrite a check that judges it:
+    - the program itself when it is a path (`tests/run.sh`, `./check.py`);
+    - every other argument that is not an option, `.` or `..` (files,
+      directories such as `tests/unit`, bare names such as `discover -s tests`);
+    - for `-m pkg.mod`, also `pkg/mod` and `pkg/mod.py`.
+    Directory entries cover everything below them. A manifest that cannot be
+    read this way raises ValueError, so the caller fails closed.
     """
     checks = manifest.get("checks") if isinstance(manifest, Mapping) else None
     if not isinstance(checks, list):
@@ -64,11 +69,21 @@ def manifest_command_paths(manifest: Mapping[str, Any]) -> tuple[str, ...]:
         command = check.get("command") if isinstance(check, Mapping) else None
         if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
             raise ValueError("a verification manifest command is not an argv list")
+        if not command:
+            raise ValueError("a verification manifest command is empty")
+        program = command[0]
+        if "/" in program or program.endswith((".py", ".sh")):
+            found.add(program)
+        previous = ""
         for argument in command[1:]:
             if argument.startswith("-") or argument in (".", ".."):
+                previous = argument
                 continue
-            if "/" in argument or argument.endswith(".py"):
-                found.add(argument)
+            found.add(argument)
+            if previous == "-m":
+                module = argument.replace(".", "/")
+                found.update({module, module + ".py"})
+            previous = argument
     return tuple(sorted(found))
 
 
@@ -88,8 +103,18 @@ def touches_verification_surface(path: str, *, extra: Iterable[str] = ()) -> boo
             return True
         if directory.startswith(candidate + "/"):
             return True
-    for name in (*_FILES, *(_normalise(entry) for entry in extra)):
+    for name in _FILES:
         if candidate == name or name.startswith(candidate + "/"):
+            return True
+    for entry in extra:
+        name = _normalise(entry)
+        if not name:
+            return True  # an extra entry naming the root covers everything
+        if (
+            candidate == name
+            or name.startswith(candidate + "/")
+            or candidate.startswith(name + "/")
+        ):
             return True
     return False
 

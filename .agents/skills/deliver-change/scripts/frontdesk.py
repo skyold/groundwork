@@ -19,9 +19,15 @@ independent controllers that cannot see each other's claims; the pilot runs one
 controller checkout per repository on one host. Writes hold the single-instance controller lock; a busy
 lock is retried for --lock-wait-seconds before the command reports
 UNAVAILABLE. This script never pushes, never merges and never writes to
-GitHub; the only processes it starts are `git rev-parse`, `git cat-file` and
-the target repository's read-only intake_readiness.py, taken from the base
-commit rather than the mutable working tree.
+GitHub; the only processes it starts are `git rev-parse`, `git merge-base`,
+`git cat-file` and the target repository's read-only intake_readiness.py.
+
+Trust: intake_readiness.py runs as committed at --trusted-ref (default
+`origin/main`, the reviewed branch), copied out of the repository, never from
+the mutable working tree or from a revision the request names. The claim's
+base must be that ref or one of its ancestors, so a front desk cannot point the
+admission at an unreviewed branch whose intake rules it rewrote. The trusted
+ref is binding configuration fixed by the operator, never ticket input.
 
 The command runs from a Groundwork checkout (it imports the runtime package
 under that checkout's `src/`) and manages another repository through
@@ -53,6 +59,7 @@ try:
         ControllerInstance,
         ControllerInstanceLocked,
         WorktreeManager,
+        resolve_database_path,
     )
     from groundwork.frontdesk import (  # noqa: E402
         DEFAULT_LEASE_SECONDS,
@@ -147,11 +154,33 @@ def resolve_commit(repo_root: Path, revision: str) -> str:
     return sha
 
 
-def read_intake_script(repo_root: Path, base_sha: str) -> bytes:
-    """Return intake_readiness.py as committed at the base, never the work tree.
+def is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    argv = [
+        "git",
+        "--no-replace-objects",
+        "-C",
+        str(repo_root),
+        "merge-base",
+        "--is-ancestor",
+        ancestor,
+        descendant,
+    ]
+    try:
+        completed = subprocess.run(
+            argv, check=False, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CommandUnavailable(f"git merge-base failed: {exc}") from exc
+    if completed.returncode in (0, 1):
+        return completed.returncode == 0
+    raise CommandUnavailable(f"git merge-base failed: {completed.stderr.strip()[:200]}")
+
+
+def read_intake_script(repo_root: Path, trusted_sha: str) -> bytes:
+    """Return intake_readiness.py as committed at the trusted revision.
 
     A front desk agent may share or edit the checkout; the admission verdict and
-    the risk it reports must come from the reviewed base revision.
+    the risk it reports must come from the reviewed branch.
     """
     argv = [
         "git",
@@ -160,7 +189,7 @@ def read_intake_script(repo_root: Path, base_sha: str) -> bytes:
         str(repo_root),
         "cat-file",
         "blob",
-        f"{base_sha}:{INTAKE_REL}",
+        f"{trusted_sha}:{INTAKE_REL}",
     ]
     try:
         completed = subprocess.run(
@@ -169,15 +198,15 @@ def read_intake_script(repo_root: Path, base_sha: str) -> bytes:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CommandUnavailable(f"git cat-file failed: {exc}") from exc
     if completed.returncode != 0 or not completed.stdout:
-        raise CommandUnavailable(f"base commit {base_sha} has no {INTAKE_REL}")
+        raise CommandUnavailable(f"trusted commit {trusted_sha} has no {INTAKE_REL}")
     return completed.stdout
 
 
 def run_intake(
-    repo_root: Path, base_sha: str, issue: int, gh_repo: str | None
+    repo_root: Path, trusted_sha: str, issue: int, gh_repo: str | None
 ) -> IntakeReport:
     try:
-        source = read_intake_script(repo_root, base_sha)
+        source = read_intake_script(repo_root, trusted_sha)
     except CommandUnavailable as exc:
         return IntakeReport.unavailable(str(exc))
     with tempfile.TemporaryDirectory(prefix="frontdesk-intake-") as scratch:
@@ -257,6 +286,21 @@ def ensure_controller_worktree(
         manager.create(claim.id)
     except ControlPlaneError as exc:
         try:
+            facts = store.worktree_facts(claim.id)
+        except ControlPlaneError as facts_error:
+            return (
+                f"controller worktree creation failed: {exc}; its state could not be"
+                f" read ({facts_error}); the claim stays active"
+            )
+        if facts.path is not None or facts.pending_create:
+            # Git may have acted: keep the claim so a repeated admit can
+            # reconcile the pending intent instead of orphaning the worktree.
+            return (
+                f"controller worktree creation failed: {exc}; a pending creation"
+                " is recorded, so the claim stays active; repeat the same admit to"
+                " resume it"
+            )
+        try:
             store.release_claim(
                 claim.id, run_id=claim.run_id, reason="controller worktree creation failed"
             )
@@ -283,9 +327,16 @@ def command_admit(args: argparse.Namespace) -> int:
             worktree_path = str(worktree_root / admission_ids(ref, args.issue).work_item_id)
         elif args.worktree_root:
             raise CommandUnavailable("--worktree-root only applies to --workspace controller")
-        base_sha = resolve_commit(repo_root, args.base_sha or args.base_ref)
-        if args.base_sha and base_sha != args.base_sha:
-            raise CommandUnavailable("--base-sha must be a full commit SHA present locally")
+        trusted_sha = resolve_commit(repo_root, args.trusted_ref)
+        base_sha = trusted_sha
+        if args.base_sha:
+            base_sha = resolve_commit(repo_root, args.base_sha)
+            if base_sha != args.base_sha:
+                raise CommandUnavailable("--base-sha must be a full commit SHA present locally")
+            if not is_ancestor(repo_root, base_sha, trusted_sha):
+                raise CommandUnavailable(
+                    f"--base-sha {base_sha} is not on the trusted ref {args.trusted_ref}"
+                )
         request = AdmissionRequest(
             ref=ref,
             issue_number=args.issue,
@@ -297,22 +348,27 @@ def command_admit(args: argparse.Namespace) -> int:
             requested_by=args.requested_by,
         )
         database = database_path(state, repo_root)
+        # Validate before creating anything: the database must live outside
+        # the checkout, so a state directory inside it is refused untouched.
+        resolve_database_path(database, repo_root)
         database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        instance = ControllerInstance(database, checkout_root=repo_root)
     except (CommandUnavailable, ControlPlaneError, OSError) as exc:
         return unavailable("admit", str(exc))
 
-    instance = ControllerInstance(database, checkout_root=repo_root)
     try:
         acquire_lock(instance, args.lock_wait_seconds)
     except ControllerInstanceLocked as exc:
         return unavailable("admit", f"controller lock is busy: {exc}")
+    except OSError as exc:
+        return unavailable("admit", f"controller lock unavailable: {exc}")
     try:
         with ControlStore(database, checkout_root=repo_root) as store:
             store.migrate()
             result = admit(
                 store,
                 request,
-                intake=lambda: run_intake(repo_root, base_sha, args.issue, args.gh_repo),
+                intake=lambda: run_intake(repo_root, trusted_sha, args.issue, args.gh_repo),
             )
             payload = result.as_dict()
             if (
@@ -393,9 +449,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent-id", help="branch prefix of the coding agent (default: --frontdesk)"
     )
     admit_parser.add_argument("--requested-by", help="GitHub login that asked for the work")
-    base = admit_parser.add_mutually_exclusive_group()
-    base.add_argument("--base-ref", default="origin/main", help="base revision (default origin/main)")
-    base.add_argument("--base-sha", help="full base commit SHA, instead of --base-ref")
+    admit_parser.add_argument(
+        "--trusted-ref",
+        default="origin/main",
+        help="reviewed branch of the target (binding configuration; default origin/main)",
+    )
+    admit_parser.add_argument(
+        "--base-sha",
+        help="full base commit SHA on the trusted ref (default: the trusted ref's tip)",
+    )
     admit_parser.add_argument("--gh-repo", help="OWNER/NAME passed to intake_readiness.py")
     admit_parser.add_argument(
         "--workspace",
