@@ -7,6 +7,6 @@
     "source_root": "src",
     "package": "groundwork"
   },
-  "substrate_version": "1.1",
+  "substrate_version": "1.2",
   "substrate_commit": "d062c42f496bbe74bf14fe6ea3db000543798bbf"
 }
