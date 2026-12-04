@@ -62,7 +62,7 @@ class _CommitFailingConnection:
         return self._connection.execute(sql, parameters)
 
 
-class WorktreeTestCase(unittest.TestCase):
+class WorktreeFixture(unittest.TestCase):
     """Fixture: a checkout with one commit, a migrated store and four items."""
 
     def setUp(self) -> None:
@@ -176,6 +176,11 @@ class WorktreeTestCase(unittest.TestCase):
             worktree_root=self.worktree_root,
             git_executable=self.git_executable,
         )
+
+
+
+class WorktreeTestCase(WorktreeFixture):
+    """Claim worktree lifecycle behaviour on the shared fixture."""
 
     # -- creation -------------------------------------------------------
 
@@ -1990,6 +1995,239 @@ class WorktreeTestCase(unittest.TestCase):
             )
         with self.assertRaises(WorktreeConflict):
             self.store.worktree_facts(claim_id)
+
+class VerificationWorktreeTests(WorktreeFixture):
+    """Detached, fixed-SHA verification worktrees for a release gate (ADR-016)."""
+
+    def candidate(self, name: str = "feature.txt") -> str:
+        """Commit a candidate on a side branch and return to main."""
+        self.git("switch", "-q", "-c", "dsh/5-candidate")
+        sha = self.commit(self.checkout, name, "candidate\n", "candidate commit")
+        self.git("switch", "-q", "main")
+        return sha
+
+    def verification_root(self) -> Path:
+        return self.worktree_root / "verify"
+
+    def verification_entries(self) -> list[Path]:
+        root = self.verification_root()
+        return list(root.iterdir()) if root.is_dir() else []
+
+    def test_create_checks_out_the_target_detached_without_events(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        branches = self.git("branch", "--list")
+        before = self.store.event_count()
+        handle = self.manager.create_verification(claim_id, target)
+        path = Path(handle.path)
+        self.assertEqual(path.parent, self.verification_root().resolve())
+        self.assertTrue(path.name.endswith(target))
+        self.assertEqual(handle.target_sha, target)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=path), target)
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD", cwd=path), "HEAD")
+        self.assertTrue((path / "feature.txt").is_file())
+        self.assertEqual(self.git("branch", "--list"), branches)
+        self.assertEqual(self.store.event_count(), before)
+        git_directory = Path(self.git("rev-parse", "--absolute-git-dir", cwd=path))
+        marker = json.loads((git_directory / "3t-worktree-owner").read_text("utf-8"))
+        self.assertEqual(
+            marker,
+            {"kind": "verification", "claim_id": claim_id, "target_sha": target},
+        )
+
+    def test_remove_deletes_a_clean_worktree_and_reports_absence(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        path = Path(self.manager.create_verification(claim_id, target).path)
+        self.assertTrue(self.manager.remove_verification(claim_id, target))
+        self.assertFalse(os.path.lexists(path))
+        self.assertFalse(self.manager.remove_verification(claim_id, target))
+        # The same candidate can be verified again after a removal.
+        again = self.manager.create_verification(claim_id, target)
+        self.assertEqual(again.path, str(path))
+
+    def test_the_base_sha_itself_is_a_valid_target(self) -> None:
+        claim_id = self.claim()
+        handle = self.manager.create_verification(claim_id, self.base_sha)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=Path(handle.path)), self.base_sha)
+
+    def test_a_missing_commit_is_refused_and_never_fetched(self) -> None:
+        claim_id = self.claim()
+        with self.assertRaises(WorktreeConflict):
+            self.manager.create_verification(claim_id, "a" * 40)
+        self.assertFalse(os.path.lexists(self.verification_root()))
+
+    def test_a_target_must_be_a_full_sha(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        for value in (target[:12], target.upper(), "HEAD", "main"):
+            with self.subTest(value=value):
+                with self.assertRaises(WorktreeDrifted):
+                    self.manager.create_verification(claim_id, value)
+                with self.assertRaises(WorktreeDrifted):
+                    self.manager.remove_verification(claim_id, value)
+
+    def test_a_target_must_descend_from_the_claim_base(self) -> None:
+        claim_id = self.claim()
+        self.git("switch", "-q", "--orphan", "unrelated")
+        unrelated = self.commit(self.checkout, "other.txt", "other\n", "unrelated root")
+        self.git("switch", "-q", "main")
+        with self.assertRaises(WorktreeDrifted):
+            self.manager.create_verification(claim_id, unrelated)
+        self.assertEqual(self.verification_entries(), [])
+
+    def test_verification_needs_an_active_live_claim(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        self.store.release_claim(claim_id, run_id="run-35", reason="done")
+        with self.assertRaises(ClaimConflict):
+            self.manager.create_verification(claim_id, target)
+        short = self.store.claim(
+            "wi-2",
+            run_id="run-lease",
+            base_sha=self.base_sha,
+            branch="codex/35-live-lease",
+            worktree=str(self.worktree_root / "wi-2"),
+            lease_seconds=1,
+        )
+        time.sleep(1.1)
+        with self.assertRaises(ClaimConflict):
+            self.manager.create_verification(short.id, target)
+        self.assertFalse(os.path.lexists(self.verification_root()))
+
+    def test_removal_is_allowed_after_the_claim_is_released(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        self.manager.create_verification(claim_id, target)
+        self.store.release_claim(claim_id, run_id="run-35", reason="settled")
+        self.assertTrue(self.manager.remove_verification(claim_id, target))
+
+    def test_an_existing_path_is_refused(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        handle = self.manager.create_verification(claim_id, target)
+        with self.assertRaises(WorktreeConflict):
+            self.manager.create_verification(claim_id, target)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=Path(handle.path)), target)
+
+    def test_removal_keeps_untracked_and_ignored_leftovers(self) -> None:
+        claim_id = self.claim()
+        self.git("switch", "-q", "-c", "dsh/5-ignore")
+        target = self.commit(self.checkout, ".gitignore", "build/\n", "ignore build")
+        self.git("switch", "-q", "main")
+        path = Path(self.manager.create_verification(claim_id, target).path)
+        for leftover in (path / "notes.txt", path / "build" / "artifact.bin"):
+            with self.subTest(leftover=leftover.name):
+                leftover.parent.mkdir(exist_ok=True)
+                leftover.write_text("left behind\n", encoding="utf-8")
+                with self.assertRaises(WorktreeNotClean):
+                    self.manager.remove_verification(claim_id, target)
+                self.assertTrue(leftover.exists())
+                leftover.unlink()
+        (path / "build").rmdir()
+        self.assertTrue(self.manager.remove_verification(claim_id, target))
+
+    def test_removal_refuses_a_moved_head(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        path = Path(self.manager.create_verification(claim_id, target).path)
+        self.git("checkout", "-q", "--detach", self.base_sha, cwd=path)
+        with self.assertRaises(WorktreeDrifted):
+            self.manager.remove_verification(claim_id, target)
+        self.assertTrue(path.exists())
+        self.git("checkout", "-q", "dsh/5-candidate", cwd=path)
+        with self.assertRaises(WorktreeDrifted):
+            self.manager.remove_verification(claim_id, target)
+        self.assertTrue(path.exists())
+
+    def test_removal_refuses_a_worktree_without_the_verification_marker(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        path = Path(self.manager.create_verification(claim_id, target).path)
+        git_directory = Path(self.git("rev-parse", "--absolute-git-dir", cwd=path))
+        owner = git_directory / "3t-worktree-owner"
+        # A Claim worktree marker never authorizes a verification removal.
+        owner.write_text(
+            json.dumps(
+                {"claim_id": claim_id, "branch": "HEAD", "base_sha": target},
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(WorktreeConflict):
+            self.manager.remove_verification(claim_id, target)
+        owner.unlink()
+        with self.assertRaises(WorktreeConflict):
+            self.manager.remove_verification(claim_id, target)
+        self.assertTrue(path.exists())
+
+    def test_another_claim_cannot_remove_the_worktree(self) -> None:
+        claim_id = self.claim()
+        other = self.claim(item_id="wi-2", branch="codex/35-other", run_id="run-other")
+        target = self.candidate()
+        path = Path(self.manager.create_verification(claim_id, target).path)
+        self.assertFalse(self.manager.remove_verification(other, target))
+        self.assertTrue(path.exists())
+
+    def test_a_filter_in_the_target_tree_is_refused_before_checkout(self) -> None:
+        claim_id = self.claim()
+        self.git("switch", "-q", "-c", "dsh/5-filter")
+        target = self.commit(
+            self.checkout, ".gitattributes", "*.txt filter=evil\n", "attributes"
+        )
+        self.git("switch", "-q", "main")
+        with self.assertRaises(WorktreeConflict):
+            self.manager.create_verification(claim_id, target)
+        self.assertEqual(self.verification_entries(), [])
+
+    def test_a_filter_configuration_never_runs(self) -> None:
+        marker = self.root / "filter-ran"
+        self.git("config", "filter.evil.smudge", "touch " + str(marker))
+        claim_id = self.claim()
+        target = self.candidate()
+        with self.assertRaises(WorktreeConflict):
+            self.manager.create_verification(claim_id, target)
+        self.assertFalse(marker.exists(), "a filter command must never run")
+        self.assertFalse(os.path.lexists(self.verification_root()))
+
+    def test_repository_hooks_never_run(self) -> None:
+        hooks = self.checkout / ".git" / "hooks"
+        hooks.mkdir(parents=True, exist_ok=True)
+        marker = self.root / "hook-ran"
+        hook = hooks / "post-checkout"
+        hook.write_text("#!/bin/sh\ntouch \"" + str(marker) + "\"\n", encoding="utf-8")
+        claim_id = self.claim()
+        # The fixture's own git commands do not neutralize hooks, so the
+        # candidate is committed before the hook is installed.
+        target = self.candidate()
+        hook.chmod(0o755)
+        self.manager.create_verification(claim_id, target)
+        self.assertFalse(marker.exists(), "a repository hook must never run")
+
+    def test_a_symlinked_verification_directory_is_refused(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.verification_root().symlink_to(outside, target_is_directory=True)
+        claim_id = self.claim()
+        with self.assertRaises(UnsafeWorktreePath):
+            self.manager.create_verification(claim_id, self.candidate())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_failed_validation_after_checkout_removes_only_that_worktree(self) -> None:
+        claim_id = self.claim()
+        target = self.candidate()
+        claim_worktree = self.manager.create(claim_id)
+        with mock.patch.object(
+            WorktreeManager,
+            "_write_verification_owner",
+            side_effect=ControlPlaneError("injected marker failure"),
+        ):
+            with self.assertRaises(ControlPlaneError):
+                self.manager.create_verification(claim_id, target)
+        self.assertEqual(self.verification_entries(), [])
+        self.assertEqual(self.manager.verify(claim_id).status, "active")
+        self.assertTrue(Path(claim_worktree.path).is_dir())
+
 
 class WorktreeEvidenceTests(WorktreeTestCase):
     """Content-level evidence catches what git's stat cache and config hide."""

@@ -49,6 +49,27 @@ Guarantees:
 * every successful write appends exactly one `worktree.*` event to the store;
   a pending intent is never an event, so a successful creation adds exactly one
   event and it is `worktree.created`.
+
+Verification worktrees (ADR-016, Requirement #5 W2) are a second, separate
+kind. A release gate checks one fixed candidate SHA -- usually a pull request
+head written by an external front desk -- in a directory this manager owns:
+
+* it is detached at the target SHA, never on a branch, so it cannot advance or
+  delete any branch;
+* the target commit must already be present locally and must descend from the
+  claim's recorded base SHA; this module never fetches, so obtaining the commit
+  is the caller's step and a missing commit is refused, not fetched;
+* its path is derived from the claim and the target SHA under the `verify/`
+  directory of the registered root, so a crashed gate finds the same path again;
+* the same repository, configuration, filter and partial-clone refusals apply
+  to the checkout and to the target tree before any checkout;
+* it carries its own ownership marker, whose shape can never match a Claim
+  worktree marker, and removal requires that marker, the detached target HEAD
+  and a clean status including ignored files; removal never forces, so a
+  verification run that leaves anything behind keeps the directory for
+  inspection;
+* it holds no work and appends no event: the gate records the verification
+  outcome itself, and the marker plus the derived path are the recovery facts.
 """
 
 from __future__ import annotations
@@ -170,6 +191,9 @@ def _is_literal_branch(branch: str) -> bool:
     return True
 _FILTER_ATTRIBUTE = re.compile(r"(?m)(?:^|\s)filter(?:=|[ \t]|$)")
 _OWNER_FILE = "3t-worktree-owner"
+_VERIFICATION_DIRECTORY = "verify"
+_VERIFICATION_KIND = "verification"
+_DETACHED = "HEAD"
 
 
 @dataclass(frozen=True)
@@ -181,6 +205,15 @@ class WorktreeHandle:
     branch: str
     base_sha: str
     head_sha: str
+
+
+@dataclass(frozen=True)
+class VerificationWorktree:
+    """A detached worktree at one fixed candidate SHA, owned by this manager."""
+
+    claim_id: str
+    target_sha: str
+    path: str
 
 
 @dataclass(frozen=True)
@@ -599,6 +632,189 @@ class WorktreeManager:
                 )
             raise
         self._store.record_worktree_removed(claim_id, path=recorded)
+
+    # -- verification worktrees ----------------------------------------
+
+    def create_verification(
+        self, claim_id: str, target_sha: str
+    ) -> VerificationWorktree:
+        """Check out one fixed candidate SHA, detached, for a release gate.
+
+        The commit must already exist locally and descend from the claim's
+        recorded base SHA.  Nothing is fetched, no branch is created and no
+        event is appended; a failure after the checkout removes only the
+        directory this call added.
+        """
+        if _FULL_SHA.fullmatch(target_sha) is None:
+            raise WorktreeDrifted(
+                "the target must be a full lowercase 40-character commit SHA"
+            )
+        claim = self._store.get_claim(claim_id)
+        if claim.state != "active":
+            raise ClaimConflict(
+                f"claim {claim_id} is {claim.state}; verification needs an active claim"
+            )
+        if utc_now() >= from_iso(claim.lease_expires_at):
+            raise ClaimConflict(
+                f"claim {claim_id} lease expired at {claim.lease_expires_at};"
+                " verification needs a live claim"
+            )
+        recorded_base = claim.base_sha
+        if _FULL_SHA.fullmatch(recorded_base) is None:
+            raise WorktreeDrifted(
+                "the claim records a base SHA that is not a full lowercase"
+                " 40-character commit SHA"
+            )
+        self._assert_checkout_identity()
+        self._assert_no_filter_configuration(self._checkout)
+        self._assert_not_partial_clone(self._checkout)
+        self._assert_no_gitdir_filter_attributes(self._checkout)
+        if not self._commit_present(target_sha):
+            raise WorktreeConflict(
+                f"commit {target_sha} is not present locally; fetch it before"
+                " verification, this manager never fetches"
+            )
+        target = self._commit(self._checkout, target_sha)
+        if target != target_sha:
+            raise WorktreeDrifted(f"the target resolves to {target}, not {target_sha}")
+        if self._commit(self._checkout, recorded_base) != recorded_base:
+            raise WorktreeDrifted(f"the claim base {recorded_base} does not resolve")
+        if not self._is_ancestor(recorded_base, target):
+            raise WorktreeDrifted(
+                f"target {target} does not descend from the claim base {recorded_base}"
+            )
+        self._assert_no_filter_attributes(target)
+        path = self._verification_path(claim_id, target, create_parent=True)
+        if os.path.lexists(path):
+            raise WorktreeConflict(
+                f"verification path {path} already exists; remove it first"
+            )
+        self._run_command(
+            ["worktree", "add", "-q", "--detach", str(path), target], cwd=self._checkout
+        )
+        ready = False
+        try:
+            self._assert_no_gitdir_filter_attributes(path)
+            actual = self._commit(path, "HEAD")
+            actual_branch = self._branch_name(path)
+            if actual != target or actual_branch != _DETACHED:
+                raise WorktreeDrifted(
+                    f"the verification worktree is at {actual} on {actual_branch},"
+                    f" not detached at {target}"
+                )
+            self._write_verification_owner(path, claim_id=claim_id, target_sha=target)
+            ready = True
+        finally:
+            if not ready:
+                self._discard_created(path)
+        return VerificationWorktree(claim_id=claim_id, target_sha=target, path=str(path))
+
+    def remove_verification(self, claim_id: str, target_sha: str) -> bool:
+        """Remove a verification worktree; False means none existed.
+
+        The claim may already be released.  Removal never forces: the marker,
+        the detached target HEAD and a clean status (ignored files included)
+        are all required, otherwise the directory is kept for inspection.
+        """
+        if _FULL_SHA.fullmatch(target_sha) is None:
+            raise WorktreeDrifted(
+                "the target must be a full lowercase 40-character commit SHA"
+            )
+        self._store.get_claim(claim_id)
+        path = self._verification_path(claim_id, target_sha, create_parent=False)
+        if not os.path.lexists(path):
+            if self._worktree_registered(path):
+                raise WorktreeConflict(
+                    f"git still registers {path} although it is absent;"
+                    " reconcile it explicitly"
+                )
+            return False
+        if path.is_symlink() or not path.is_dir():
+            raise UnsafeWorktreePath("the verification path is not a real directory")
+        if not self._verification_owner_matches(
+            path, claim_id=claim_id, target_sha=target_sha
+        ):
+            raise WorktreeConflict(
+                "the verification path lacks the verification ownership marker"
+            )
+        self._assert_not_partial_clone(path)
+        actual = self._commit(path, "HEAD")
+        actual_branch = self._branch_name(path)
+        if actual != target_sha or actual_branch != _DETACHED:
+            raise WorktreeDrifted(
+                f"the verification worktree is at {actual} on {actual_branch},"
+                f" not detached at {target_sha}"
+            )
+        self._assert_no_filter_configuration(path)
+        self._assert_no_gitdir_filter_attributes(path)
+        pending = self._pending(path)
+        if pending:
+            raise WorktreeNotClean(
+                f"the verification worktree has {len(pending.splitlines())}"
+                " pending path(s); it is kept for inspection"
+            )
+        self._run_command(["worktree", "remove", str(path)], cwd=self._checkout)
+        return True
+
+    def _verification_path(
+        self, claim_id: str, target_sha: str, *, create_parent: bool
+    ) -> Path:
+        parent = self._root / _VERIFICATION_DIRECTORY
+        if create_parent and not os.path.lexists(parent):
+            try:
+                parent.mkdir()
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ControlPlaneError(
+                    f"cannot create the verification directory: {exc}"
+                ) from exc
+        if os.path.lexists(parent) and (parent.is_symlink() or not parent.is_dir()):
+            raise UnsafeWorktreePath(
+                "the verification directory must be a real directory"
+            )
+        claim_digest = hashlib.sha256(claim_id.encode("utf-8")).hexdigest()[:16]
+        return self._checked_path(str(parent / f"{claim_digest}-{target_sha}"))
+
+    def _commit_present(self, sha: str) -> bool:
+        """Whether the commit exists locally; any lookup error counts as absent."""
+        completed = self._invoke(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=self._checkout)
+        return completed.returncode == 0
+
+    def _verification_marker(self, *, claim_id: str, target_sha: str) -> dict[str, str]:
+        return {
+            "kind": _VERIFICATION_KIND,
+            "claim_id": claim_id,
+            "target_sha": target_sha,
+        }
+
+    def _write_verification_owner(
+        self, path: Path, *, claim_id: str, target_sha: str
+    ) -> None:
+        marker = self._verification_marker(claim_id=claim_id, target_sha=target_sha)
+        try:
+            self._owner_path(path).write_text(
+                json.dumps(marker, sort_keys=True), encoding="utf-8"
+            )
+        except OSError as exc:
+            raise ControlPlaneError(
+                f"cannot write the verification ownership marker: {exc}"
+            ) from exc
+
+    def _verification_owner_matches(
+        self, path: Path, *, claim_id: str, target_sha: str
+    ) -> bool:
+        try:
+            text = self._owner_path(path).read_text(encoding="utf-8")
+        except (OSError, ControlPlaneError, UnicodeDecodeError):
+            return False
+        try:
+            marker = json.loads(text)
+        except ValueError:
+            return False
+        return marker == self._verification_marker(
+            claim_id=claim_id, target_sha=target_sha
+        )
 
     # -- validation helpers --------------------------------------------
 
@@ -1183,6 +1399,7 @@ __all__ = [
     "GIT_PREFIX_ARGUMENTS",
     "GIT_STATUS_ARGUMENTS",
     "WORKTREE_STATUSES",
+    "VerificationWorktree",
     "WorktreeHandle",
     "WorktreeManager",
     "WorktreeStatus",
