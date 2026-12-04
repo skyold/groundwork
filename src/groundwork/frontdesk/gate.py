@@ -82,7 +82,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _RUN_FRONTDESK = re.compile(r"frontdesk:(?P<frontdesk>[a-z][a-z0-9-]{0,31}):(?P<ticket>.+)")
 # Every form GitHub links as closing: `#N`, `owner/repo#N` and issue URLs.
 _CLOSING = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+"
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*"
     r"(?:[\w.-]+/[\w.-]+#|#|https?://\S+?/issues/)(?P<number>[0-9]+)\b",
     re.IGNORECASE,
 )
@@ -239,10 +239,14 @@ def _identity_problem(pr: "PullRequestFacts", admission: Admission | None) -> st
         return f"no front desk admission names branch {pr.head_ref!r}"
     if pr.cross_repository:
         return "the pull request comes from another repository (a fork)"
+    if not admission.claimed_at:
+        return f"claim {admission.claim.id} has no recorded claim time"
     if not opened_after_claim(pr, admission):
         return (
-            f"pull request #{pr.number} was opened at {pr.created_at}, before claim"
-            f" {admission.claim.id} was taken at {admission.claimed_at}"
+            f"pull request #{pr.number} was opened at {pr.created_at} (GitHub clock),"
+            f" before claim {admission.claim.id} was taken at {admission.claimed_at}"
+            f" (this host's clock, {CLOCK_SKEW_SECONDS}s skew tolerated); if this host's"
+            " clock runs fast, correct it, otherwise this is an older pull request"
         )
     return None
 

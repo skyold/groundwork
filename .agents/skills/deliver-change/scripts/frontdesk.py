@@ -54,7 +54,15 @@ closed meanwhile. Gate stops there: the Acceptance Packet and
 READY_FOR_ACCEPTANCE need the Review evidence and follow the Review. The
 comment is keyed by (pull request, head, conclusion), written at most once,
 and only a comment by the account gh is signed in as counts as already
-written. The controller lock is held only for the store phases, never during
+written. Its body carries the receipt digest of the run that first wrote it;
+a later run on the same head records its own fact but does not comment
+again. The front desk must use a different GitHub account from the one gh is
+signed in as here: anyone posting as that account could pre-empt the comment.
+`gh api user` must work for that account (a GitHub App installation token
+cannot answer it, so the comment stays unknown). --gh-repo is binding
+configuration like --trusted-ref: the pull request's URL must name it, so a
+rewritten remote cannot point gh and fetch at another repository. The
+controller lock is held only for the store phases, never during
 verification.
 
 Not a sandbox: the code under verification runs as the operator's OS user and
@@ -503,14 +511,16 @@ class GhError(Exception):
 _REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _REPO_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 _LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?")
-# Repository-local configuration that can make git run a command, rewrite the
-# remote or load more configuration. The controller checkout is never shared
-# with a front desk; one that carries such keys is refused, not trusted.
-_RISKY_LOCAL_CONFIG = re.compile(
-    r"(core\.(sshcommand|gitproxy|fsmonitor|hookspath|askpass)"
-    r"|include\..*|includeif\..*|credential\..*|url\..*|http\..*|filter\..*"
-    r"|remote\..*\.(uploadpack|receivepack|proxy|vcs)"
-    r"|protocol\..*|uploadpack\..*|gpg\..*|diff\..*\.command|merge\..*\.driver)",
+# The only repository-local (and per-worktree) configuration a controller
+# checkout may carry: what `git clone` writes. Anything else - a command-running
+# key, an include, worktree config, a redirect - is refused rather than judged,
+# because a list of dangerous keys is never complete.
+_ALLOWED_LOCAL_CONFIG = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase"
+    r"|precomposeunicode|symlinks)"
+    r"|extensions\.objectformat"
+    r"|remote\.[^.\s]+\.(url|fetch)"
+    r"|branch\..+\.(remote|merge)",
     re.IGNORECASE,
 )
 _VERIFIER: Any = None
@@ -549,24 +559,39 @@ def git_output(
     return completed.stdout
 
 
-def refuse_risky_local_config(repo_root: Path, remote: str) -> None:
-    """Refuse a controller checkout whose local config could run commands."""
-    raw = git_output(repo_root, ["config", "--local", "--null", "--list"], label="config")
-    risky: list[str] = []
-    for entry in raw.decode("utf-8", "replace").split("\0"):
-        key = entry.split("\n", 1)[0].strip()
-        if not key:
+def refuse_risky_local_config(repo_root: Path) -> None:
+    """Refuse a controller checkout carrying anything beyond clone defaults.
+
+    Checked: every local and worktree configuration entry against an
+    allowlist, active hooks, and object alternates (which let
+    core.alternateRefsCommand run during a fetch).
+    """
+    raw = git_output(
+        repo_root, ["config", "--show-scope", "--null", "--list"], label="config"
+    )
+    fields = raw.decode("utf-8", "replace").split("\0")
+    unexpected: set[str] = set()
+    for scope, entry in zip(fields[0::2], fields[1::2]):
+        if scope not in ("local", "worktree"):
             continue
-        if key.casefold() == f"remote.{remote}.url".casefold():
-            continue  # the fetch remote itself
-        if _RISKY_LOCAL_CONFIG.fullmatch(key):
-            risky.append(key)
-    if risky:
+        key = entry.split("\n", 1)[0].strip()
+        if key and _ALLOWED_LOCAL_CONFIG.fullmatch(key) is None:
+            unexpected.add(f"{scope}:{key}")
+    if unexpected:
         raise CommandUnavailable(
-            "the controller checkout's local git config sets keys that can run"
-            f" commands or redirect fetches: {', '.join(sorted(set(risky)))}"
+            "the controller checkout carries git config beyond clone defaults:"
+            f" {', '.join(sorted(unexpected))}; use a clean clone for the controller"
         )
-    hooks = repo_root / ".git" / "hooks"
+    common = Path(
+        git_output(repo_root, ["rev-parse", "--git-common-dir"], label="rev-parse")
+        .decode("utf-8", "replace")
+        .strip()
+    )
+    if not common.is_absolute():
+        common = repo_root / common
+    if (common / "objects" / "info" / "alternates").exists():
+        raise CommandUnavailable("the controller checkout uses object alternates; refused")
+    hooks = common / "hooks"
     if hooks.is_dir() and any(
         entry.is_file() and not entry.name.endswith(".sample") for entry in hooks.iterdir()
     ):
@@ -621,6 +646,12 @@ def read_pull_request(
         raise CommandUnavailable(f"cannot read pull request #{number}: {exc}") from exc
     if pr.number != number:
         raise CommandUnavailable(f"gh returned pull request #{pr.number}, not #{number}")
+    if gh_repo is not None:
+        slug, _host = url_slug(pr.url, number)
+        if slug.casefold() != gh_repo.casefold():
+            raise CommandUnavailable(
+                f"pull request #{number} belongs to {slug}, not the bound {gh_repo}"
+            )
     return pr
 
 
@@ -957,21 +988,30 @@ class GhCommentAdapter:
         return {"id": item.get("id"), "url": item.get("html_url")}
 
 
-def comment_target(
-    pr: "fdgate.PullRequestFacts", gh_repo: str | None
-) -> tuple[str, str | None]:
-    if gh_repo:
-        if _REPO_SLUG.fullmatch(gh_repo) is None:
-            raise CommandUnavailable(f"--gh-repo must be OWNER/NAME, not {gh_repo!r}")
-        return gh_repo, None
-    parsed = urlparse(pr.url)
+def url_slug(url: str, number: int) -> tuple[str, str | None]:
+    parsed = urlparse(url)
     parts = [part for part in parsed.path.split("/") if part]
-    if len(parts) < 4 or parts[2] != "pull" or parts[3] != str(pr.number):
-        raise CommandUnavailable(f"cannot derive OWNER/NAME from {pr.url!r}; pass --gh-repo")
+    if len(parts) < 4 or parts[2] != "pull" or parts[3] != str(number):
+        raise CommandUnavailable(f"cannot derive OWNER/NAME from {url!r}")
     slug = f"{parts[0]}/{parts[1]}"
     if _REPO_SLUG.fullmatch(slug) is None:
-        raise CommandUnavailable(f"cannot derive OWNER/NAME from {pr.url!r}; pass --gh-repo")
+        raise CommandUnavailable(f"cannot derive OWNER/NAME from {url!r}")
     return slug, parsed.hostname or None
+
+
+def checked_gh_repo(value: str) -> str:
+    if _REPO_SLUG.fullmatch(value) is None:
+        raise CommandUnavailable(f"--gh-repo must be OWNER/NAME, not {value!r}")
+    return value
+
+
+def comment_target(
+    pr: "fdgate.PullRequestFacts", gh_repo: str
+) -> tuple[str, str | None]:
+    slug, host = url_slug(pr.url, pr.number)
+    if slug.casefold() != gh_repo.casefold():
+        raise CommandUnavailable(f"pull request belongs to {slug}, not the bound {gh_repo}")
+    return gh_repo, host
 
 
 COMMENT_ATTEMPTS = 5
@@ -1131,8 +1171,9 @@ def command_gate(args: argparse.Namespace) -> int:
         database = database_path(state_root(args.state_dir), repo_root)
         resolve_database_path(database, repo_root)
         remote = checked_remote(args.remote)
+        checked_gh_repo(args.gh_repo)
         lease_seconds = checked_lease(args.lease_seconds)
-        refuse_risky_local_config(repo_root, remote)
+        refuse_risky_local_config(repo_root)
         trusted_sha = resolve_commit(repo_root, args.trusted_ref)
         pr = read_pull_request(repo_root, args.pr, args.gh_repo)
     except (CommandUnavailable, ControlPlaneError, OSError) as exc:
@@ -1338,6 +1379,7 @@ def command_settle(args: argparse.Namespace) -> int:
         repo_root = repository_root(args.repo_root)
         database = database_path(state_root(args.state_dir), repo_root)
         resolve_database_path(database, repo_root)
+        checked_gh_repo(args.gh_repo)
         pr = read_pull_request(repo_root, args.pr, args.gh_repo)
     except (CommandUnavailable, ControlPlaneError, OSError) as exc:
         return unavailable("settle", str(exc))
@@ -1457,7 +1499,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     def pull_request(command: argparse.ArgumentParser) -> None:
         command.add_argument("--pr", type=int, required=True, help="pull request number")
-        command.add_argument("--gh-repo", help="OWNER/NAME for gh (default: gh's own detection)")
+        command.add_argument(
+            "--gh-repo",
+            required=True,
+            help="OWNER/NAME of the target on GitHub (binding configuration, never ticket"
+            " input); the pull request must belong to it",
+        )
         command.add_argument(
             "--lock-wait-seconds", type=float, default=120.0, help="bounded wait for the lock"
         )

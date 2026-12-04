@@ -61,6 +61,7 @@ class ManualFrontdeskTests(GateCliFixture):
             ISSUE="12",
             TICKET="M-1",
             PR=str(PR_NUMBER),
+            GH_REPO="example/repo",
             OPEN_DRAFT_PR=f"{prefix} open",
             HUMAN_MERGE=f"{prefix} merge",
         )

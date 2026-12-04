@@ -191,7 +191,8 @@ class GateCliFixture(unittest.TestCase):
 
     def cli(self, *arguments: str) -> tuple[int, dict]:
         process = subprocess.run(
-            [sys.executable, "-B", str(CLI), *arguments, "--repo-root", str(self.target)],
+            [sys.executable, "-B", str(CLI), *arguments, "--repo-root", str(self.target),
+             *(("--gh-repo", "example/repo") if arguments[0] in ("gate", "settle") else ())],
             capture_output=True,
             text=True,
             timeout=600,

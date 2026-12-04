@@ -277,6 +277,31 @@ class GatePrecheckTests(GateCliFixture):
         self.assertIn("core.sshcommand", result["reason"].casefold())
         self.assertEqual(self.comments(), [])
 
+    def test_config_bypasses_and_a_foreign_repository_are_unavailable(self) -> None:
+        self.admit()
+        head = self.deliver("fine, delivered\n")
+        self.open_pr(head)
+        self.git(self.target, "config", "extensions.worktreeConfig", "true")
+        self.git(self.target, "config", "--worktree", "core.sshCommand", "touch pwned")
+        code, result = self.cli("gate", "--pr", str(PR_NUMBER))
+        self.assertEqual(code, 2, result)
+        self.assertIn("worktreeconfig", result["reason"].casefold())
+        self.git(self.target, "config", "--unset", "extensions.worktreeConfig")
+        (self.target / ".git" / "config.worktree").unlink()
+        alternates = self.target / ".git" / "objects" / "info" / "alternates"
+        alternates.write_text(str(self.origin / ".git" / "objects") + "\n", encoding="utf-8")
+        code, result = self.cli("gate", "--pr", str(PR_NUMBER))
+        self.assertEqual(code, 2, result)
+        self.assertIn("alternates", result["reason"])
+        alternates.unlink()
+        self.open_pr(head, url=f"https://github.invalid/other/repo/pull/{PR_NUMBER}")
+        code, result = self.cli("gate", "--pr", str(PR_NUMBER))
+        self.assertEqual(code, 2, result)
+        self.assertIn("not the bound example/repo", result["reason"])
+        self.open_pr(head)
+        code, result = self.cli("gate", "--pr", str(PR_NUMBER), "--no-comment")
+        self.assertEqual(code, 0, result)
+
 
 class GateWritebackTests(GateCliFixture):
     def test_unknown_comment_outcome_is_reconciled_without_a_duplicate(self) -> None:

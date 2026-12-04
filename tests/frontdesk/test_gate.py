@@ -118,6 +118,7 @@ class PullRequestFactsTests(unittest.TestCase):
             ),
             (7, 8),
         )
+        self.assertEqual(fdgate.closing_references("Fixes:#12 and fixes#13"), (12, 13))
 
 
 class LookupAndPrecheckTests(GateFixture):

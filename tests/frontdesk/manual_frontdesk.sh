@@ -14,6 +14,7 @@
 #   WORK_REPO       the agent's own working repository (the front desk's)
 #   ISSUE, TICKET   the Change Issue number and this front desk's ticket id
 #   PR              the pull request number the hosting side assigns
+#   GH_REPO         OWNER/NAME of the target (binding configuration)
 #   OPEN_DRAFT_PR   command run as: $OPEN_DRAFT_PR <branch> <head-sha>
 #   HUMAN_MERGE     command run as: $HUMAN_MERGE (stands in for the human)
 # Output: one line per step, "<step> <exit code> <decision>".
@@ -46,7 +47,8 @@ $OPEN_DRAFT_PR "$branch" "$head"
 
 # 3. Release gate: groundwork verifies the fixed head itself.
 gate_status=0
-gated=$("$python" -B "$FRONTDESK_CLI" gate --repo-root "$TARGET_REPO" --pr "$PR") \
+gated=$("$python" -B "$FRONTDESK_CLI" gate --repo-root "$TARGET_REPO" \
+    --gh-repo "$GH_REPO" --pr "$PR") \
     || gate_status=$?
 echo "gate $gate_status $(printf '%s' "$gated" | decision)"
 [ "$gate_status" -eq 0 ] || exit "$gate_status"
@@ -54,7 +56,8 @@ echo "gate $gate_status $(printf '%s' "$gated" | decision)"
 # 4. Acceptance stays human; then the front desk retires the admission.
 $HUMAN_MERGE
 settle_status=0
-settled=$("$python" -B "$FRONTDESK_CLI" settle --repo-root "$TARGET_REPO" --pr "$PR") \
+settled=$("$python" -B "$FRONTDESK_CLI" settle --repo-root "$TARGET_REPO" \
+    --gh-repo "$GH_REPO" --pr "$PR") \
     || settle_status=$?
 echo "settle $settle_status $(printf '%s' "$settled" | decision)"
 exit "$settle_status"
