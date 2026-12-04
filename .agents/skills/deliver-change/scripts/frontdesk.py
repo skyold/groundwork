@@ -19,6 +19,10 @@ lock is retried for --lock-wait-seconds before the command reports
 UNAVAILABLE. This script never pushes, never merges and never writes to
 GitHub; the only processes it starts are `git rev-parse` and the target
 repository's read-only intake_readiness.py.
+
+The command runs from a Groundwork checkout (it imports the runtime package
+under that checkout's `src/`) and manages another repository through
+--repo-root. A derived checkout that lacks the package reports UNAVAILABLE.
 """
 
 from __future__ import annotations
@@ -37,27 +41,45 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from groundwork.control_plane import (  # noqa: E402
-    ControlPlaneError,
-    ControlStore,
-    ControllerInstance,
-    ControllerInstanceLocked,
-    WorktreeManager,
-)
-from groundwork.frontdesk import (  # noqa: E402
-    DEFAULT_LEASE_SECONDS,
-    UNAVAILABLE,
-    WORKSPACE_CONTROLLER,
-    WORKSPACE_EXTERNAL,
-    WORKSPACE_MODES,
-    AdmissionRequest,
-    AdmissionResult,
-    ExternalRef,
-    IntakeReport,
-    admission_ids,
-    admit,
-    list_admissions,
-)
+try:
+    from groundwork.control_plane import (  # noqa: E402
+        ControlPlaneError,
+        ControlStore,
+        ControllerInstance,
+        ControllerInstanceLocked,
+        WorktreeManager,
+    )
+    from groundwork.frontdesk import (  # noqa: E402
+        DEFAULT_LEASE_SECONDS,
+        UNAVAILABLE,
+        WORKSPACE_CONTROLLER,
+        WORKSPACE_EXTERNAL,
+        WORKSPACE_MODES,
+        AdmissionRequest,
+        AdmissionResult,
+        ExternalRef,
+        IntakeReport,
+        admission_ids,
+        admit,
+        list_admissions,
+    )
+except ImportError as exc:  # a derived checkout without the runtime package
+    print(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "decision": "UNAVAILABLE",
+                "exit_code": 2,
+                "reason": (
+                    "the front desk runtime package is not importable from"
+                    f" {SRC}: {exc}; run this command from a Groundwork checkout"
+                    " and point --repo-root at the target repository"
+                ),
+            },
+            ensure_ascii=False,
+        )
+    )
+    raise SystemExit(2) from exc
 
 INTAKE_REL = ".agents/skills/deliver-change/scripts/intake_readiness.py"
 STATE_ENV = "GROUNDWORK_STATE_DIR"
