@@ -223,6 +223,27 @@ class AdmitTests(AdmissionFixture):
         assert replay.claim is not None
         self.assertEqual(replay.claim.base_sha, BASE)
 
+    def test_branch_leaf_names_the_branch_and_binds_replays(self) -> None:
+        result = self.run_admit(self.request(branch_leaf="calm-otter"))
+        self.assertEqual(result.decision, ADMITTED)
+        assert result.claim is not None
+        self.assertEqual(result.claim.branch, "dsh/12/calm-otter")
+        self.assertIn("dsh/12/calm-otter", result.delivery_fragment or "")
+        again = self.run_admit(self.request(branch_leaf="calm-otter"))
+        self.assertEqual(again.decision, ADMITTED)
+        self.assertTrue(again.replayed)
+        for leaf in ("other-otter", None):
+            with self.subTest(leaf=leaf):
+                refused = self.run_admit(self.request(branch_leaf=leaf))
+                self.assertEqual(refused.decision, NOT_ADMITTED)
+                self.assertIn("different parameters", refused.reason)
+
+    def test_replay_of_a_slug_branch_with_a_leaf_is_refused(self) -> None:
+        self.run_admit(self.request("T-1"))
+        refused = self.run_admit(self.request("T-1", branch_leaf="calm-otter"))
+        self.assertEqual(refused.decision, NOT_ADMITTED)
+        self.assertIn("different parameters", refused.reason)
+
     def test_resume_with_a_different_risk_needs_a_human(self) -> None:
         ids = admission_ids(ExternalRef("dsh", "T-1"), 12)
         self.store.record_requirement(ids.requirement_id, title="partial", contract_digest="d")
@@ -300,6 +321,15 @@ class InputValidationTests(unittest.TestCase):
             dict(lease_seconds=10),
             dict(lease_seconds=10**7),
             dict(requested_by="bad login"),
+            dict(branch_leaf=""),
+            dict(branch_leaf="a/b"),
+            dict(branch_leaf="a..b"),
+            dict(branch_leaf="x.lock"),
+            dict(branch_leaf="trailing."),
+            dict(branch_leaf="-flag"),
+            dict(branch_leaf=".hidden"),
+            dict(branch_leaf="sp ace"),
+            dict(branch_leaf="x" * 65),
         )
         for overrides in bad:
             fields = dict(ref=ref, issue_number=1, base_sha=BASE, agent_id="dsh")
@@ -312,6 +342,10 @@ class InputValidationTests(unittest.TestCase):
         self.assertEqual(branch_for("dsh", 3, "Fix: README typo!"), "dsh/3-fix-readme-typo")
         self.assertEqual(branch_for("dsh", 3, "修复文档"), "dsh/3-change")
         self.assertEqual(branch_for("dsh", 3, None), "dsh/3-change")
+        self.assertEqual(branch_for("dsh", 3, "ignored", "calm-otter"), "dsh/3/calm-otter")
+        self.assertEqual(branch_for("dsh", 3, None, "T_1.v2"), "dsh/3/T_1.v2")
+        with self.assertRaises(AdmissionInputError):
+            branch_for("dsh", 3, None, "a/b")
         long_title = " ".join(["word"] * 30)
         self.assertLessEqual(len(branch_for("dsh", 3, long_title).split("-", 1)[1]), 40)
 

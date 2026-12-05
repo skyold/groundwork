@@ -420,6 +420,7 @@ def command_admit(args: argparse.Namespace) -> int:
             worktree_path=worktree_path,
             lease_seconds=args.lease_seconds,
             requested_by=args.requested_by,
+            branch_leaf=args.branch_leaf,
         )
         database = database_path(state, repo_root)
         # Validate before creating anything: the database must live outside
@@ -1470,6 +1471,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent-id", help="branch prefix of the coding agent (default: --frontdesk)"
     )
     admit_parser.add_argument("--requested-by", help="GitHub login that asked for the work")
+    admit_parser.add_argument(
+        "--branch-leaf",
+        help="last branch segment the front desk binds pull requests by;"
+        " the branch becomes <agent>/<issue>/<leaf>",
+    )
     admit_parser.add_argument(
         "--trusted-ref",
         default="origin/main",
