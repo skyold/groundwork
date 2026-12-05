@@ -707,7 +707,7 @@ class BoundaryTest(unittest.TestCase):
     def test_repository_is_clean_and_json_is_deterministic(self) -> None:
         report = BOUNDARY.scan(REPO)
         self.assertEqual(report["status"], "clean", report["violations"])
-        self.assertEqual(report["files_scanned"], 33)
+        self.assertEqual(report["files_scanned"], 35)
         self.assertNotIn("anchored", report)
         self.assertNotIn("data_driven_calls", report)
         outputs = []
