@@ -24,6 +24,29 @@
 - `frontdesk.py` 从不推送、从不合并；它对 GitHub 的唯一写操作是 `gate` 的 PR 评论（`--no-comment` 可关闭）。
 - `gate` 与 `settle` 的每个结论会在控制数据库旁的 `northstar.jsonl` 追加一行去重记录。
 
+## REFUSED（退出码 `4`）
+
+`gate` 和 `settle` 在认定这个 PR 不属于一个有效的准入时返回 REFUSED。它不是对代码的结论：不同于 FAILED（验证执行后未通过），REFUSED 表示 PR、准入与 Claim 的对应关系或状态不成立。原因逐条列在输出的 `reasons` 里；同样的输入重跑结果不会变，只有消除原因之后才值得再次运行，也不要换一种调用方式绕过它。
+
+`gate` 在验证开始前返回 REFUSED 的情况：
+
+- 目标仓库的控制数据库还不存在，即尚无任何准入；
+- 没有以该 PR 的 head 分支命名的准入；
+- PR 来自另一个仓库（fork）；
+- PR 的创建时间早于该准入的 Claim（视为更早的旧 PR）。创建时间取自 GitHub，Claim 时间取自运行命令的主机，两者允许一小段时钟偏差；若本机时钟偏快，需先校正；准入没有记录认领时间时同样拒绝；
+- PR 不是 OPEN；
+- Claim 不是 active（例如已释放），或其租约已过期。
+
+此外，验证在 groundwork 的 worktree 里运行期间，若准入被改动、Claim 失效或租约过期、或 PR 不再是 OPEN，`gate` 也返回 REFUSED，这次验证的结果不予采用。
+
+`settle` 返回 REFUSED 的情况：
+
+- 目标仓库的控制数据库不存在，或没有以该 PR 的 head 分支命名的准入；
+- PR 来自 fork，或创建时间早于该准入的 Claim（与 `gate` 相同的判断）；
+- PR 的状态不是已合并（MERGED）或已关闭（CLOSED），也就是仍然打开。
+
+遇到 REFUSED 时，把 `reasons` 交给人工并停止；`settle` 在 PR 合并或关闭后再运行即可。
+
 ## 信任边界
 
 - 前台不拥有流程权威。放行只以 `gate` 在 groundwork 自己的 worktree 里对 PR 固定 head SHA 的独立验证为准；前台或 agent 自报的测试结果、截图和日志都不作为证据。
