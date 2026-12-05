@@ -40,7 +40,7 @@
   sh /path/to/groundwork/.agents/frontdesk/dsh/prepare.sh --controller /path/to/controller-clone --work-clone /path/to/dsh-clone --gh-repo OWNER/NAME --state-dir /path/to/groundwork-state
   ```
 
-  可选参数：`--trusted-ref`（默认 `origin/main`），`--no-refresh`（准入前不 fetch 控制器的 `origin`）。
+  可选参数：`--trusted-ref`（默认 `origin/main`），`--no-refresh`（准入前不 fetch 控制器和工作克隆的 `origin`；控制器的 fetch 由 `admit --refresh` 在 groundwork 内完成，有超时）。
 - **交付须知**：把 `delivery-requirements.md` 分隔线之间的段落放进 worker 的提示词；不要启用任何让 agent 合并、开自动合并或标 ready 的提示词段。
 
 ## 一个工单的流程
@@ -64,7 +64,16 @@
 
    运行 `gate` / `settle` 的终端里，`gh` 登录的是上面第 3 步的 gate 账号。
 
-DSH 重试工单时，`prepare.sh` 可以再次运行：同一工单的准入会重放，已存在且属于本工单的 worktree 会原样复用，agent 已有的提交不受影响。
+DSH 重试工单时，`prepare.sh` 可以再次运行：同一工单的准入会重放，已存在且属于本工单的 worktree 会原样复用，agent 已有的提交不受影响；工单目录被删掉的，会重新建出来。
+
+`prepare.sh` 在准入之前先检查本地条件（两个克隆不同、工单目录为绝对路径且不存在、为空或已是工作克隆的 worktree），这些不满足时什么都不登记。准入之后仍可能失败（例如工作克隆里拿不到基线、同名分支不从基线出发），这时标准错误里会写明 `the admission stands`：准入已登记，修正原因后在 DSH 中重试同一工单即可重放准入并建好目录。若 DSH 无法重试该工单（W5 核实），这条准入会一直占住该 Issue，直到租约到期后按 `admit` 给出的原因收尾，再用新工单请求。
+
+## 安全边界与残余风险
+
+- 信任锚点在 `gate`：无论工单目录里发生了什么，放行只看 groundwork 在自己的 worktree 里对 PR 固定 head SHA 的重新验证。
+- `prepare.sh` 对工作克隆和工单目录运行 git 时关闭 hooks、文件系统监视和自动维护，agent 写进工作克隆共享 git 目录的脚本不会在 prepare 中运行；控制器克隆只由 `frontdesk.py` 操作。
+- 残余风险：DSH 的 agent 与 groundwork 如果以同一个系统用户运行，agent 本来就能写控制器克隆和控制面状态目录，上面的措施挡不住。试点期接受这一点（ADR-016 的确认记录）；要消除它，需要让 agent 以独立用户或在沙箱中运行，而不是改本绑定。
+- 工作克隆的 fetch 没有超时；git 不会提示输入凭据，私有仓库拿不到凭据时 fetch 直接失败。
 
 ## 退出码与排查
 
@@ -76,6 +85,8 @@ DSH 重试工单时，`prepare.sh` 可以再次运行：同一工单的准入会
 - `not the bound repository`：工单所在仓库与 `--gh-repo` 不一致。
 - `ticket not admitted (NOT_ADMITTED)` / `(NEEDS_HUMAN)`：Issue 没有通过准入评估，按原因修改 Issue 后重试。
 - `ticket directory exists and is not this ticket's worktree`：工单目录里有别的内容，清理后重试。
+- `DSH_SUPERAGENT_DIR is not an absolute path`：DSH 给出的工单目录不是绝对路径（W5 核实其形式）。
+- `the admission stands`：准入已登记，按上一节修正后重试同一工单。
 - `the controller and the work clone are the same repository`：给 groundwork 单独准备控制器克隆。
 
 ## 待 W5 核实的事实
@@ -88,5 +99,6 @@ W5（DSH 摸底）在首个消费项目上逐项确认，结果以评论写进 R
 - 在 worker 的 git 配置下，控制器和工作克隆 fetch 私有仓库时能否拿到凭据；拿不到时改用 `--no-refresh` 并由所有者另行更新控制器克隆。
 - `DSH_SUPERAGENT_NAME` 的格式和字符集是否总能作为一个 git 分支段（`admit` 拒绝不能作为单个分支段的名字）；`DSH_SUPERAGENT_TICKET` 是否满足外部引用的字符集。
 - PR 按分支最后一段绑定工单的规则，对 `dsh/<Issue 号>/<短名>` 这种多段分支是否成立。
+- `DSH_SUPERAGENT_DIR` 是否总是绝对路径；prepare 命令运行时的当前目录是否可被 agent 写入。
 - superagent 要求的 `dsh` 版本与 Review 适配器钉死的版本是否冲突。
 - agent 是否会遵守“只在当前分支提交”，以及 DSH 默认提示词中有无与之冲突的分支指令。

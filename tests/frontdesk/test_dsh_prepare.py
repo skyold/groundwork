@@ -28,6 +28,8 @@ BRANCH = f"dsh/12/{NAME}"
 
 @unittest.skipIf(shutil.which("sh") is None, "POSIX sh is required")
 class DshPrepareTests(GateCliFixture):
+    SHELL = "sh"
+
     def setUp(self) -> None:
         super().setUp()
         self.work = self.root / "work"
@@ -60,7 +62,7 @@ class DshPrepareTests(GateCliFixture):
         environment.update(variables)
         return subprocess.run(
             [
-                "sh",
+                self.SHELL,
                 str(PREPARE),
                 "--controller",
                 str(controller or self.target),
@@ -114,6 +116,43 @@ class DshPrepareTests(GateCliFixture):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(self.git(self.dir, "rev-parse", "HEAD"), head)
 
+    def test_deleted_ticket_directory_is_created_again(self) -> None:
+        self.assertEqual(self.prepare().returncode, 0)
+        shutil.rmtree(self.dir)
+        process = self.prepare()
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(self.git(self.dir, "branch", "--show-current"), BRANCH)
+
+    def test_failure_after_admission_is_recovered_by_a_retry(self) -> None:
+        # A stray branch of the same name that does not descend from the base.
+        self.git(self.work, "switch", "-q", "--orphan", BRANCH)
+        self.git(self.work, "commit", "-q", "--allow-empty", "-m", "stray")
+        self.git(self.work, "switch", "-q", "main")
+        process = self.prepare()
+        self.assertEqual(process.returncode, 2, process.stdout + process.stderr)
+        self.assertIn("the admission stands", process.stderr)
+        self.assertFalse(self.dir.exists())
+        self.git(self.work, "branch", "-q", "-D", BRANCH)
+        again = self.prepare()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(len(self.active_admissions()), 1)
+        self.assertEqual(self.git(self.dir, "rev-parse", "HEAD"), self.base)
+
+    def test_existing_branch_from_the_base_is_checked_out(self) -> None:
+        self.git(self.work, "branch", BRANCH, self.base)
+        process = self.prepare()
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(self.git(self.dir, "branch", "--show-current"), BRANCH)
+
+    def test_refresh_admits_from_the_current_trusted_ref(self) -> None:
+        self.write(self.origin / "docs.txt", "newer\n")
+        self.git(self.origin, "add", "docs.txt")
+        self.git(self.origin, "commit", "-q", "-m", "newer main")
+        tip = self.git(self.origin, "rev-parse", "HEAD")
+        process = self.prepare(DSH_SUPERAGENT_GITHUB_REPOSITORY="Example/Repo")
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(self.git(self.dir, "rev-parse", "HEAD"), tip)
+
     def test_existing_empty_directory_is_used(self) -> None:
         self.dir.mkdir()
         process = self.prepare()
@@ -143,6 +182,8 @@ class DshPrepareTests(GateCliFixture):
             ("shared clone", {}, (), self.work, 2, "same repository"),
             ("unknown option", {}, ("--force",), None, 2, "unknown argument"),
             ("bad leaf", {"DSH_SUPERAGENT_NAME": "a/b"}, (), None, 2, "UNAVAILABLE"),
+            ("relative directory", {"DSH_SUPERAGENT_DIR": "tickets/x"}, (), None, 2,
+             "absolute path"),
         )
         for label, variables, extra, controller, code, needle in cases:
             with self.subTest(label):
@@ -152,6 +193,13 @@ class DshPrepareTests(GateCliFixture):
                 self.assertFalse(self.dir.exists())
         self.assertEqual(self.active_admissions(), [])
         self.assertEqual(self.git(self.work, "branch", "--list", "dsh/*"), "")
+
+
+@unittest.skipIf(shutil.which("dash") is None, "dash is not installed")
+class DshPrepareDashTests(DshPrepareTests):
+    """The same cases under dash, a strict POSIX shell."""
+
+    SHELL = "dash"
 
 
 if __name__ == "__main__":

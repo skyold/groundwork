@@ -401,6 +401,8 @@ def command_admit(args: argparse.Namespace) -> int:
             worktree_path = str(worktree_root / admission_ids(ref, args.issue).work_item_id)
         elif args.worktree_root:
             raise CommandUnavailable("--worktree-root only applies to --workspace controller")
+        if args.refresh:
+            refresh_controller(repo_root, checked_remote(args.remote))
         trusted_sha = resolve_commit(repo_root, args.trusted_ref)
         base_sha = trusted_sha
         if args.base_sha:
@@ -654,6 +656,24 @@ def read_pull_request(
                 f"pull request #{number} belongs to {slug}, not the bound {gh_repo}"
             )
     return pr
+
+
+def refresh_controller(repo_root: Path, remote: str) -> None:
+    """Fetch the controller's remote so the trusted ref is current before admitting."""
+    refuse_risky_local_config(repo_root)
+    git_output(
+        repo_root,
+        [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            remote,
+        ],
+        label="fetch",
+        timeout=GH_TIMEOUT_SECONDS,
+    )
 
 
 def fetch_pull_head(repo_root: Path, remote: str, number: int, expected: str) -> None:
@@ -1486,6 +1506,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="full base commit SHA on the trusted ref (default: the trusted ref's tip)",
     )
     admit_parser.add_argument("--gh-repo", help="OWNER/NAME passed to intake_readiness.py")
+    admit_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="fetch --remote before resolving the trusted ref",
+    )
+    admit_parser.add_argument(
+        "--remote", default="origin", help="remote fetched by --refresh (default origin)"
+    )
     admit_parser.add_argument(
         "--workspace",
         choices=WORKSPACE_MODES,

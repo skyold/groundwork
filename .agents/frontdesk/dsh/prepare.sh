@@ -25,7 +25,8 @@
 #   --state-dir    groundwork control state (default $GROUNDWORK_STATE_DIR or
 #                  ~/.local/state/groundwork); gate and settle must use the same
 #   --trusted-ref  reviewed branch admissions start from (default origin/main)
-#   --no-refresh   do not fetch the controller's origin before admitting
+#   --no-refresh   do not fetch the controller's and the work clone's origin
+#                  before admitting
 #
 # Environment (set by DSH): DSH_SUPERAGENT_GITHUB_REPOSITORY,
 # DSH_SUPERAGENT_GITHUB_NUMBER, DSH_SUPERAGENT_GITHUB_PR_HEAD,
@@ -36,14 +37,31 @@
 set -eu
 
 PYTHON=${GROUNDWORK_PYTHON:-python3}
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-cli="$here/../../skills/deliver-change/scripts/frontdesk.py"
+GIT_TERMINAL_PROMPT=0
+GIT_NO_REPLACE_OBJECTS=1
+export GIT_TERMINAL_PROMPT GIT_NO_REPLACE_OBJECTS
 
 fail() {
     # fail <exit code> <message>
     printf 'groundwork prepare: %s\n' "$2" >&2
     exit "$1"
 }
+
+# Git in the work clone and the ticket directory runs with hooks, the
+# filesystem monitor and automatic maintenance off: agents can write the work
+# clone's shared git directory, and nothing they put there may run here.
+g() {
+    git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 \
+        -c maintenance.auto=false "$@"
+}
+
+# real <directory>: its physical absolute path.
+real() {
+    (CDPATH= cd -- "$1" 2>/dev/null && pwd -P)
+}
+
+here=$(real "$(dirname -- "$0")") || fail 2 "cannot locate this binding's directory"
+cli="$here/../../skills/deliver-change/scripts/frontdesk.py"
 
 controller=""
 work_clone=""
@@ -76,8 +94,16 @@ name=${DSH_SUPERAGENT_NAME:-}
 dir=${DSH_SUPERAGENT_DIR:-}
 [ -n "$ticket" ] || fail 2 "DSH_SUPERAGENT_TICKET is not set; run this as DSH's prepare command"
 [ -n "$name" ] || fail 2 "DSH_SUPERAGENT_NAME is not set"
-[ -n "$dir" ] || fail 2 "DSH_SUPERAGENT_DIR is not set"
-[ "$repository" = "$gh_repo" ] \
+case "$dir" in
+    /*) ;;
+    '') fail 2 "DSH_SUPERAGENT_DIR is not set" ;;
+    *) fail 2 "DSH_SUPERAGENT_DIR is not an absolute path: $dir" ;;
+esac
+# GitHub owner and repository names are case-insensitive.
+lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+[ "$(lower "$repository")" = "$(lower "$gh_repo")" ] \
     || fail 2 "ticket repository '$repository' is not the bound repository '$gh_repo'"
 case "$number" in
     ''|0*|*[!0-9]*) fail 2 "DSH_SUPERAGENT_GITHUB_NUMBER is not an issue number: '$number'" ;;
@@ -89,29 +115,53 @@ if [ -n "$pr_head" ]; then
 fi
 
 # --- The two clones must be distinct ---------------------------------------
-controller_dir=$(git -C "$controller" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+controller_dir=$(g -C "$controller" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
     || fail 2 "controller is not a git checkout: $controller"
-work_dir=$(git -C "$work_clone" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+work_dir=$(g -C "$work_clone" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
     || fail 2 "work clone is not a git checkout: $work_clone"
-controller_dir=$(CDPATH= cd -- "$controller_dir" && pwd -P)
-work_dir=$(CDPATH= cd -- "$work_dir" && pwd -P)
+controller_dir=$(real "$controller_dir") || fail 2 "cannot resolve $controller_dir"
+work_dir=$(real "$work_dir") || fail 2 "cannot resolve $work_dir"
 [ "$controller_dir" != "$work_dir" ] \
     || fail 2 "the controller and the work clone are the same repository; give groundwork its own clone"
 
-# --- Admission ---------------------------------------------------------------
-if [ "$refresh" -eq 1 ]; then
-    git -C "$controller" -c core.hooksPath=/dev/null fetch --quiet --no-tags origin \
-        || fail 2 "could not fetch the controller's origin (use --no-refresh to admit from the local trusted ref)"
+# --- Local preconditions, checked before anything is admitted --------------
+# Forget worktrees whose directories are gone, so a ticket directory that was
+# deleted can be created again on a retry.
+g -C "$work_clone" worktree prune || fail 2 "could not prune the work clone's worktrees"
+reuse=0
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+    [ -d "$dir" ] && [ ! -L "$dir" ] || fail 2 "ticket directory is not a directory: $dir"
+    if [ -n "$(ls -A "$dir")" ]; then
+        # A retried ticket: reuse the directory only if it is already a
+        # worktree of the work clone (its branch is checked after admission).
+        top=$(g -C "$dir" rev-parse --show-toplevel 2>/dev/null) || top=""
+        common=$(g -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=""
+        [ -n "$top" ] && [ -n "$common" ] \
+            || fail 2 "ticket directory exists and is not this ticket's worktree: $dir"
+        top=$(real "$top") || fail 2 "cannot resolve $top"
+        common=$(real "$common") || fail 2 "cannot resolve $common"
+        [ "$top" = "$(real "$dir")" ] && [ "$common" = "$work_dir" ] \
+            || fail 2 "ticket directory exists and is not this ticket's worktree: $dir"
+        reuse=1
+    fi
 fi
+if [ "$refresh" -eq 1 ]; then
+    g -C "$work_clone" fetch --quiet --no-tags origin \
+        || fail 2 "could not fetch the work clone's origin (use --no-refresh to skip)"
+fi
+
+# --- Admission ---------------------------------------------------------------
 set -- admit --repo-root "$controller" --issue "$number" --frontdesk dsh \
     --external-ref "$ticket" --agent-id dsh --branch-leaf "$name" \
     --trusted-ref "$trusted_ref" --gh-repo "$gh_repo"
+[ "$refresh" -eq 0 ] || set -- "$@" --refresh
 [ -z "$state_dir" ] || set -- "$@" --state-dir "$state_dir"
 status=0
 admitted=$("$PYTHON" -B "$cli" "$@") || status=$?
 
 field() {
-    printf '%s' "$admitted" | "$PYTHON" -c '
+    # -I: the current directory may be writable by agents; import nothing from it.
+    printf '%s' "$admitted" | "$PYTHON" -I -c '
 import json, sys
 value = json.load(sys.stdin).get(sys.argv[1])
 sys.stdout.write("" if value is None else str(value))
@@ -121,6 +171,7 @@ if [ "$status" -ne 0 ]; then
     decision=$(field decision 2>/dev/null) || decision=""
     reason=$(field reason 2>/dev/null) || reason=""
     [ -n "$decision" ] || { decision=UNAVAILABLE; reason="admit did not answer: $admitted"; }
+    case "$status" in 1|2|3) ;; *) status=2 ;; esac
     fail "$status" "ticket not admitted ($decision): $reason"
 fi
 branch=$(field branch) || fail 2 "admit answered without a branch"
@@ -129,42 +180,41 @@ base=$(field base_sha) || fail 2 "admit answered without a base"
 case "$base" in
     *[!0-9a-f]*|'') fail 2 "admit answered a malformed base: $base" ;;
 esac
+# From here on the ticket is admitted. A failure leaves the admission in
+# place; retrying the ticket replays it and tries the directory again.
+retry="the admission stands; fix this and retry the ticket"
 
 # --- The ticket directory ---------------------------------------------------
-if ! git -C "$work_clone" cat-file -e "$base^{commit}" 2>/dev/null; then
-    git -C "$work_clone" fetch --quiet --no-tags origin \
-        || fail 2 "could not fetch the work clone's origin for base $base"
-    git -C "$work_clone" cat-file -e "$base^{commit}" 2>/dev/null \
-        || fail 2 "base $base is not in the work clone's origin"
+if ! g -C "$work_clone" cat-file -e "$base^{commit}" 2>/dev/null; then
+    g -C "$work_clone" fetch --quiet --no-tags origin \
+        || fail 2 "could not fetch the work clone's origin for base $base; $retry"
+    g -C "$work_clone" cat-file -e "$base^{commit}" 2>/dev/null \
+        || fail 2 "base $base is not in the work clone's origin; $retry"
 fi
 
-if [ -d "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
-    # A retried ticket: reuse the directory only if it is already this
-    # ticket's worktree, on the admitted branch, descending from the base.
-    top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || top=""
-    current=$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null) || current=""
-    common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=""
-    [ -z "$common" ] || common=$(CDPATH= cd -- "$common" && pwd -P)
-    [ -n "$top" ] && [ "$(CDPATH= cd -- "$top" && pwd -P)" = "$(CDPATH= cd -- "$dir" && pwd -P)" ] \
-        && [ "$common" = "$work_dir" ] && [ "$current" = "$branch" ] \
-        || fail 2 "ticket directory exists and is not this ticket's worktree: $dir"
-    git -C "$dir" merge-base --is-ancestor "$base" HEAD \
-        || fail 2 "ticket directory's branch does not descend from the admitted base $base"
-elif git -C "$work_clone" show-ref --verify --quiet "refs/heads/$branch"; then
-    git -C "$work_clone" merge-base --is-ancestor "$base" "refs/heads/$branch" \
-        || fail 2 "branch $branch exists and does not descend from the admitted base $base"
-    git -C "$work_clone" worktree add --quiet "$dir" "$branch" \
-        || fail 2 "could not create the ticket worktree at $dir"
+if [ "$reuse" -eq 1 ]; then
+    current=$(g -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null) || current=""
+    [ "$current" = "$branch" ] \
+        || fail 2 "ticket directory is on '$current', not the admitted branch $branch; $retry"
+    g -C "$dir" merge-base --is-ancestor "$base" HEAD \
+        || fail 2 "ticket directory's branch does not descend from the admitted base $base; $retry"
+elif g -C "$work_clone" show-ref --verify --quiet "refs/heads/$branch"; then
+    g -C "$work_clone" merge-base --is-ancestor "$base" "refs/heads/$branch" \
+        || fail 2 "branch $branch exists and does not descend from the admitted base $base; $retry"
+    g -C "$work_clone" worktree add --quiet "$dir" "$branch" \
+        || fail 2 "could not create the ticket worktree at $dir; $retry"
 else
-    git -C "$work_clone" worktree add --quiet -b "$branch" "$dir" "$base" \
-        || fail 2 "could not create the ticket worktree at $dir"
+    g -C "$work_clone" worktree add --quiet -b "$branch" "$dir" "$base" \
+        || fail 2 "could not create the ticket worktree at $dir; $retry"
 fi
 
 # --- Delivery notes for the agent -------------------------------------------
 # Kept in the worktree's private git directory, so the working tree stays clean
 # and the notes can never be committed.
-notes="$(git -C "$dir" rev-parse --absolute-git-dir)/groundwork-delivery.md"
-field delivery_fragment > "$notes" || fail 2 "could not write the delivery notes to $notes"
+git_dir=$(g -C "$dir" rev-parse --absolute-git-dir) \
+    || fail 2 "cannot find the ticket worktree's git directory; $retry"
+notes="$git_dir/groundwork-delivery.md"
+field delivery_fragment > "$notes" || fail 2 "could not write the delivery notes to $notes; $retry"
 printf 'groundwork: ticket %s admitted for Issue #%s on branch %s from %s\n' \
     "$ticket" "$number" "$branch" "$base"
 printf 'groundwork: delivery notes at %s\n\n' "$notes"
