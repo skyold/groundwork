@@ -17,6 +17,14 @@
 | `settle` | 在 PR 合并或关闭后收尾该准入：释放 Claim，清理 `gate` 的验证 worktree。 | PR 已合并或已关闭之后。PR 仍打开、或找不到对应准入时返回 REFUSED；有 worktree 未能清理时返回 NEEDS_HUMAN，检查后可再次运行。 | `0` SETTLED，`2` UNAVAILABLE，`3` NEEDS_HUMAN，`4` REFUSED |
 | `status` | 只读列出目标仓库的前台准入及其 Claim；`--active` 只列出持有活动 Claim 的准入。 | 任何时候，用于查看占用和排查。 | `0` 成功，`2` UNAVAILABLE |
 
+前台管理多个项目、按目标分发时（[ADR-017](../../doc/adr/ADR-017-goal-level-multi-project-dispatch.md)），`frontdesk.py` 另有三个辅助命令。它们不创建、读取或修改 Claim，不改变上面四个命令的行为：
+
+| 命令 | 作用 | 退出码 |
+|---|---|---|
+| `projects` | 管理状态目录里的项目登记 `projects.json`（`list`、`show`、`add`、`remove`）：只记录各项目的克隆路径、受信任引用和并行上限，不授予权限 | `0` 成功，`2` 输入无效或文件不可读写 |
+| `board` | 只读：列出各登记项目的活动准入和剩余并行额度；某个项目读不出来时只在它自己的条目里报错 | `0` 成功，`2` 登记不可用或有项目出错 |
+| `plan` | 离线：按依赖、范围路径、前台风险上限和验证面，把一个目标的 Issue 排成可并行的批次 | `0` PLANNED，`3` NEEDS_HUMAN（有 Issue 前台不能派发），`2` 输入不成立 |
+
 补充说明：
 
 - UNAVAILABLE（`2`）表示命令此次无法得出结论，例如控制器锁在 `--lock-wait-seconds` 内拿不到、`gh` 或 git 失败、从缺少运行时包的检出运行。它不是否定结论，恢复输入后可以重试。
