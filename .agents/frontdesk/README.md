@@ -26,7 +26,7 @@
 
 ## REFUSED（退出码 `4`）
 
-`gate` 和 `settle` 在认定这个 PR 不属于一个有效的准入时返回 REFUSED。它不是对代码的结论：不同于 FAILED（验证执行后未通过），REFUSED 表示 PR、准入与 Claim 的对应关系或状态不成立。原因逐条列在输出的 `reasons` 里；同样的输入重跑结果不会变，只有消除原因之后才值得再次运行，也不要换一种调用方式绕过它。
+`gate` 和 `settle` 在 PR、准入与 Claim 的对应关系或状态不成立、命令因此不能继续时返回 REFUSED。它不是对代码的结论，也不同于另外两种结果：FAILED 表示验证已执行但未通过；NEEDS_HUMAN 表示对应关系成立，但交付违反了前台已接受的交付规则（例如 PR 不是 Draft、正文缺少 `Refs #<Issue>` 或带有会在合并时关闭 Issue 的引用），或 head 处的验证面与受信任引用不一致，需要人工决定。REFUSED 的原因逐条列在输出的 `reasons` 里；原因不消除，重跑得到的仍是 REFUSED，也不要换一种调用方式绕过它。
 
 `gate` 在验证开始前返回 REFUSED 的情况：
 
@@ -45,7 +45,7 @@
 - PR 来自 fork，或创建时间早于该准入的 Claim（与 `gate` 相同的判断）；
 - PR 的状态不是已合并（MERGED）或已关闭（CLOSED），也就是仍然打开。
 
-遇到 REFUSED 时，把 `reasons` 交给人工并停止；`settle` 在 PR 合并或关闭后再运行即可。
+遇到 REFUSED 时，把 `reasons` 交给人工并停止。其中 `settle` 因 PR 仍打开而拒绝的，PR 合并或关闭后再运行即可；其余情形需先处理 `reasons` 指出的问题。
 
 ## 信任边界
 
