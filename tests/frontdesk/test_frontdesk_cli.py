@@ -136,6 +136,14 @@ class FrontdeskCliTests(unittest.TestCase):
         self.assertEqual(status["admissions"][0]["claims"][0]["claim_id"], payload["claim_id"])
         self.assertNotIn(self.repo, Path(status["database"]).parents)
 
+    def test_branch_leaf_names_the_admitted_branch(self) -> None:
+        code, payload = self.admit("T-1", "--branch-leaf", "calm-otter")
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["branch"], "dsh/12/calm-otter")
+        bad_code, bad = self.admit("T-2", "--branch-leaf", "a/b")
+        self.assertNotEqual(bad_code, 0, bad)
+        self.assertNotEqual(bad["decision"], "ADMITTED")
+
     def test_refusals_use_fixed_exit_codes(self) -> None:
         cases = (
             (intake_payload("NOT_ADMISSIBLE"), 1, "NOT_ADMITTED"),

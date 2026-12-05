@@ -65,6 +65,8 @@ _INTAKE_EXIT = {"ADMISSIBLE": 0, "NOT_ADMISSIBLE": 1, "NEEDS_HUMAN": 1, "UNAVAIL
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _TICKET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{0,127}")
 _REQUESTER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+# One Git ref path segment: no "..", no ".lock" suffix, no trailing dot.
+_LEAF = re.compile(r"(?!.*\.\.)(?!.*\.lock$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?<!\.)")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _RISK = re.compile(r"R[0-3]")
 _RISK_STATEMENT = re.compile(r"风险等级\s*(R[0-3])")
@@ -131,11 +133,23 @@ def admission_ids(ref: ExternalRef, issue_number: int) -> AdmissionIds:
     )
 
 
-def branch_for(agent_id: str, issue_number: int, title: str | None) -> str:
-    """Return `<agent-id>/<number>-<slug>`, the branch the front desk must use."""
+def branch_for(
+    agent_id: str, issue_number: int, title: str | None, leaf: str | None = None
+) -> str:
+    """Return the branch the front desk must use.
+
+    `<agent-id>/<number>-<slug>` by default. A front desk that binds pull
+    requests to its tickets by the branch's last path segment (DSH binds a pull
+    request whose branch ends in the ticket's short name) passes that segment
+    as `leaf` and gets `<agent-id>/<number>/<leaf>`.
+    """
     if not isinstance(agent_id, str) or _NAME.fullmatch(agent_id) is None:
         raise AdmissionInputError("agent_id must match [a-z][a-z0-9-]{0,31}")
     _require_issue_number(issue_number)
+    if leaf is not None:
+        if not isinstance(leaf, str) or _LEAF.fullmatch(leaf) is None:
+            raise AdmissionInputError("branch leaf must be one plain Git ref segment")
+        return f"{agent_id}/{issue_number}/{leaf}"
     words = re.findall(r"[a-z0-9]+", (title or "").casefold())
     slug = ""
     for word in words:
@@ -268,6 +282,7 @@ class AdmissionRequest:
     worktree_path: str | None = None
     lease_seconds: int = DEFAULT_LEASE_SECONDS
     requested_by: str | None = None
+    branch_leaf: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.ref, ExternalRef):
@@ -298,6 +313,10 @@ class AdmissionRequest:
             or _REQUESTER.fullmatch(self.requested_by) is None
         ):
             raise AdmissionInputError("requested_by must be a GitHub-style login")
+        if self.branch_leaf is not None and (
+            not isinstance(self.branch_leaf, str) or _LEAF.fullmatch(self.branch_leaf) is None
+        ):
+            raise AdmissionInputError("branch_leaf must be one plain Git ref segment")
 
     @property
     def worktree(self) -> str:
@@ -559,6 +578,12 @@ def _replay_mismatch(request: AdmissionRequest, claim: ClaimRecord) -> str | Non
         return f"workspace {claim.worktree!r}, requested {request.worktree!r}"
     if not claim.branch.startswith(f"{request.agent_id}/"):
         return f"branch {claim.branch!r}, requested agent {request.agent_id!r}"
+    if request.branch_leaf is not None:
+        expected = f"{request.agent_id}/{request.issue_number}/{request.branch_leaf}"
+        if claim.branch != expected:
+            return f"branch {claim.branch!r}, requested {expected!r}"
+    elif claim.branch.count("/") != 1:
+        return f"branch {claim.branch!r} was admitted with a branch leaf"
     return None
 
 
@@ -694,7 +719,9 @@ def admit(
         ids.work_item_id,
         run_id=request.ref.run_id,
         base_sha=request.base_sha,
-        branch=branch_for(request.agent_id, request.issue_number, report.issue_title),
+        branch=branch_for(
+            request.agent_id, request.issue_number, report.issue_title, request.branch_leaf
+        ),
         worktree=request.worktree,
         lease_seconds=request.lease_seconds,
     )
