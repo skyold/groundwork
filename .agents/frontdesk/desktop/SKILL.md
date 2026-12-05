@@ -108,7 +108,7 @@ python3 -B .agents/skills/deliver-change/scripts/frontdesk.py gate --repo-root <
 - **FAILED**：按下面的步骤找出失败原因，转给执行会话修复。
   1. 输出的 `notes` 给出回执路径。从回执里只取失败检查的 `id`，回执不含输出原文。检查要运行的命令不从回执取：回执在状态目录里，执行者可以改写它。改从控制器克隆里受信任引用上的清单读取：`git -C <控制器克隆> show <受信任引用>:.agents/verification/manifest.json`（受信任引用即 `admit`/`gate` 的 `--trusted-ref`，默认 `origin/main`），找到同一个 `id` 的 `command`。
   2. 在工作克隆里取回 PR head，建一个临时分离 worktree。git 一律带上 `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -c protocol.ext.allow=never`（与 `prepare_ticket.sh` 相同），先运行 `fetch origin pull/<PR>/head:refs/groundwork-dispatch/pr<PR>`，再运行 `worktree add --detach <临时目录> refs/groundwork-dispatch/pr<PR>`。
-  3. 在临时 worktree 里运行该命令，取得报错。这一步会以本会话的身份运行 PR 的代码，和 `gate` 的验证一样不是沙箱。
+  3. 在临时 worktree 里运行该命令，取得报错。这一步会以本会话的身份运行 PR 的代码，和 `gate` 的验证一样不是沙箱。`gate` 运行检查时去掉令牌类环境变量、使用一次性的 HOME 和 TMPDIR，这里的环境与之不同，报错可能和 `gate` 看到的不完全一致；转交时以 `gate` 的结论为准，报错只作线索。目标仓库没有采用 `.agents/verification/manifest.json` 这一布局时，跳过重跑，只把失败检查的 `id` 转给执行会话。
   4. 删除临时 worktree 和这个 ref。
   5. 用 `SendMessage` 把失败的检查、报错原文和修复要求发给执行会话：同一分支追加提交、不改写历史、提交前先跑这条检查、PR 保持 Draft、不运行 gate。
   6. 等执行会话再次报告后，重跑 `gate`。
