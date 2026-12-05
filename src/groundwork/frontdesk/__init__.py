@@ -43,6 +43,23 @@ from .admission import (
     list_admissions,
     render_delivery_fragment,
 )
+from .projects import (
+    Project,
+    ProjectInputError,
+    add_project,
+    find_project,
+    make_project,
+    parse_registry,
+    remove_project,
+    render_registry,
+)
+from .schedule import (
+    Plan,
+    ScheduleInputError,
+    WorkUnit,
+    parse_units,
+    plan_waves,
+)
 from .surface import (
     VERIFICATION_SURFACE_DIRECTORIES,
     VERIFICATION_SURFACE_FILES,
@@ -64,6 +81,19 @@ __all__ = [
     "NOT_ADMITTED",
     "RESULT_SCHEMA_VERSION",
     "UNAVAILABLE",
+    "Plan",
+    "Project",
+    "ProjectInputError",
+    "ScheduleInputError",
+    "WorkUnit",
+    "add_project",
+    "find_project",
+    "make_project",
+    "parse_registry",
+    "parse_units",
+    "plan_waves",
+    "remove_project",
+    "render_registry",
     "VERIFICATION_SURFACE_DIRECTORIES",
     "VERIFICATION_SURFACE_FILES",
     "WORKSPACE_CONTROLLER",

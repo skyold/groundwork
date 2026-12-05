@@ -193,7 +193,7 @@ class DeclarationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["status"], "clean")
-        self.assertEqual(report["files_scanned"], 33)
+        self.assertEqual(report["files_scanned"], 35)
         self.assertEqual(
             sorted(report),
             ["files_scanned", "root", "schema_version", "status", "violations"],
