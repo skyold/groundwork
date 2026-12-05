@@ -71,8 +71,10 @@ DSH 重试工单时，`prepare.sh` 可以再次运行：同一工单的准入会
 ## 安全边界与残余风险
 
 - 信任锚点在 `gate`：无论工单目录里发生了什么，放行只看 groundwork 在自己的 worktree 里对 PR 固定 head SHA 的重新验证。
-- `prepare.sh` 对工作克隆和工单目录运行 git 时关闭 hooks、文件系统监视和自动维护，agent 写进工作克隆共享 git 目录的脚本不会在 prepare 中运行；控制器克隆只由 `frontdesk.py` 操作。
-- 残余风险：DSH 的 agent 与 groundwork 如果以同一个系统用户运行，agent 本来就能写控制器克隆和控制面状态目录，上面的措施挡不住。试点期接受这一点（ADR-016 的确认记录）；要消除它，需要让 agent 以独立用户或在沙箱中运行，而不是改本绑定。
+- `prepare.sh` 对工作克隆和工单目录运行 git 时关闭 hooks、文件系统监视、自动维护和 `ext::` 传输；控制器克隆只由 `frontdesk.py` 操作。
+- 残余风险一：工作克隆的 git 配置由 agent 掌控（所有工单 worktree 共用它）。上面的措施只缩小、不消除 agent 让命令在 prepare 中运行的途径：`core.sshCommand`、`credential.helper`、`url.*.insteadOf`、`remote.*.uploadpack` 等配置可以在 fetch 时执行命令，`filter.*` 过滤器可以在建 worktree 检出时执行命令。prepare 的上下文知道控制器路径和状态目录，所以 agent 与 prepare 之间若没有隔离，这一层挡不住它。
+- 残余风险二：DSH 的 agent 与 groundwork 如果以同一个系统用户运行，agent 本来就能写控制器克隆和控制面状态目录。
+- 试点期接受这两点（ADR-016 的确认记录）；放行仍由 `gate` 独立验证把关。要消除它们，需要让 agent 以独立用户或在沙箱中运行，并且不与 prepare 共享可写的工作克隆配置，而不是改本绑定。
 - 工作克隆的 fetch 没有超时；git 不会提示输入凭据，私有仓库拿不到凭据时 fetch 直接失败。
 
 ## 退出码与排查
@@ -87,6 +89,7 @@ DSH 重试工单时，`prepare.sh` 可以再次运行：同一工单的准入会
 - `ticket directory exists and is not this ticket's worktree`：工单目录里有别的内容，清理后重试。
 - `DSH_SUPERAGENT_DIR is not an absolute path`：DSH 给出的工单目录不是绝对路径（W5 核实其形式）。
 - `the admission stands`：准入已登记，按上一节修正后重试同一工单。
+- 重试时 `admit` 报 `git fetch failed`：默认每次运行都会 fetch 控制器的 `origin`，重放准入时也是；网络或凭据暂时不可用时，可在该次重试用 `--no-refresh`（重放沿用已登记的基线，不受影响）。
 - `the controller and the work clone are the same repository`：给 groundwork 单独准备控制器克隆。
 
 ## 待 W5 核实的事实
@@ -100,5 +103,6 @@ W5（DSH 摸底）在首个消费项目上逐项确认，结果以评论写进 R
 - `DSH_SUPERAGENT_NAME` 的格式和字符集是否总能作为一个 git 分支段（`admit` 拒绝不能作为单个分支段的名字）；`DSH_SUPERAGENT_TICKET` 是否满足外部引用的字符集。
 - PR 按分支最后一段绑定工单的规则，对 `dsh/<Issue 号>/<短名>` 这种多段分支是否成立。
 - `DSH_SUPERAGENT_DIR` 是否总是绝对路径；prepare 命令运行时的当前目录是否可被 agent 写入。
+- DSH 是否把 agent 与 prepare 命令隔离（不同用户、沙箱），以及 agent 能否写工作克隆的 git 配置（见“残余风险一”）。
 - superagent 要求的 `dsh` 版本与 Review 适配器钉死的版本是否冲突。
 - agent 是否会遵守“只在当前分支提交”，以及 DSH 默认提示词中有无与之冲突的分支指令。

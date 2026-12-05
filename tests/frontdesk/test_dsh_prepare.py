@@ -153,6 +153,13 @@ class DshPrepareTests(GateCliFixture):
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
         self.assertEqual(self.git(self.dir, "rev-parse", "HEAD"), tip)
 
+    def test_worktree_on_another_branch_is_refused_before_admission(self) -> None:
+        self.git(self.work, "worktree", "add", "-q", "-b", "other", str(self.dir), self.base)
+        process = self.prepare()
+        self.assertEqual(process.returncode, 2, process.stdout + process.stderr)
+        self.assertIn("not this ticket's branch", process.stderr)
+        self.assertEqual(self.active_admissions(), [])
+
     def test_existing_empty_directory_is_used(self) -> None:
         self.dir.mkdir()
         process = self.prepare()

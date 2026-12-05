@@ -48,11 +48,13 @@ fail() {
 }
 
 # Git in the work clone and the ticket directory runs with hooks, the
-# filesystem monitor and automatic maintenance off: agents can write the work
-# clone's shared git directory, and nothing they put there may run here.
+# filesystem monitor, automatic maintenance and the ext transport off. This
+# narrows, but does not close, what agents can make run here through the work
+# clone's shared git directory: its configuration can still run commands
+# during fetch and checkout (see README, residual risk).
 g() {
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 \
-        -c maintenance.auto=false "$@"
+        -c maintenance.auto=false -c protocol.ext.allow=never "$@"
 }
 
 # real <directory>: its physical absolute path.
@@ -142,6 +144,9 @@ if [ -e "$dir" ] || [ -L "$dir" ]; then
         common=$(real "$common") || fail 2 "cannot resolve $common"
         [ "$top" = "$(real "$dir")" ] && [ "$common" = "$work_dir" ] \
             || fail 2 "ticket directory exists and is not this ticket's worktree: $dir"
+        current=$(g -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null) || current=""
+        [ "$current" = "dsh/$number/$name" ] \
+            || fail 2 "ticket directory is on '$current', not this ticket's branch dsh/$number/$name"
         reuse=1
     fi
 fi
@@ -193,9 +198,6 @@ if ! g -C "$work_clone" cat-file -e "$base^{commit}" 2>/dev/null; then
 fi
 
 if [ "$reuse" -eq 1 ]; then
-    current=$(g -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null) || current=""
-    [ "$current" = "$branch" ] \
-        || fail 2 "ticket directory is on '$current', not the admitted branch $branch; $retry"
     g -C "$dir" merge-base --is-ancestor "$base" HEAD \
         || fail 2 "ticket directory's branch does not descend from the admitted base $base; $retry"
 elif g -C "$work_clone" show-ref --verify --quiet "refs/heads/$branch"; then
