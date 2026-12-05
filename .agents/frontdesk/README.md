@@ -41,8 +41,11 @@
 
 绑定目录不放规则、风险等级、授权或阈值，也不复制通用层的逻辑；需要这类内容时引用 ADR-016 或目标仓库的 L2 规范。
 
+所有绑定共用 [`prepare_ticket.sh`](prepare_ticket.sh) 来准入并准备工单目录：它先检查本地条件，再调用 `admit`，然后在前台自己的克隆里按准入的分支和基线建工单 worktree，并把交付须知写进该 worktree 的 git 目录。绑定只负责把各自前台的工单信息映射成它的参数（参数说明见脚本开头）。
+
 ## 现有绑定
 
 | 绑定 | 前台 | 状态 |
 |---|---|---|
 | [`dsh/`](dsh/README.md) | DSH superagent | W5 暂停 |
+| [`desktop/`](desktop/README.md) | Claude 桌面应用（`dispatch` skill） | 试用 |
