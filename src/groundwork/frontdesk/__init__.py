@@ -3,8 +3,9 @@
 A front desk (DSH superagent, a self-built dispatcher, or a person) receives
 instructions and runs coding agents. Groundwork owns only admission and
 release: `admit` turns an explicit request into a Claim after the target
-repository's intake contract passes, and `gate` (W3b) re-verifies the pull
-request on a fixed head SHA in a controller-owned worktree.
+repository's intake contract passes, `gate` re-verifies the pull request on a
+fixed head SHA in a controller-owned worktree (logic in the `gate` submodule),
+and `settle` retires the admission after merge or close.
 
 This package is pure logic: it starts no process, runs no Git and touches no
 network. The command line entry that does lives in
@@ -12,6 +13,8 @@ network. The command line entry that does lives in
 """
 
 from __future__ import annotations
+
+from . import gate
 
 from .admission import (
     ADMITTED,
@@ -49,6 +52,7 @@ from .surface import (
 )
 
 __all__ = [
+    "gate",
     "ADMITTED",
     "DEFAULT_LEASE_SECONDS",
     "EXIT_CODES",
