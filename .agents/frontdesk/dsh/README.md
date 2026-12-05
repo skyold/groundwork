@@ -6,7 +6,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `prepare.sh` | DSH 的 prepare 命令。调用 `frontdesk.py admit`；准入则在 DSH 的工作克隆里按准入的分支和基线建工单目录，并写下交付须知；不准入则让 prepare 失败，DSH 随之让工单失败并显示原因。 |
+| `prepare.sh` | DSH 的 prepare 命令。校验 DSH 给出的工单信息后，交给所有绑定共用的 [`../prepare_ticket.sh`](../prepare_ticket.sh)。调用 `frontdesk.py admit`；准入则在 DSH 的工作克隆里按准入的分支和基线建工单目录，并写下交付须知；不准入则让 prepare 失败，DSH 随之让工单失败并显示原因。 |
 | `delivery-requirements.md` | 粘贴进 DSH worker 提示词的一段文字，告诉 agent 去哪里读交付须知。 |
 | `README.md` | 本文件：安装、配置、试点期操作和待 W5 核实的事实。 |
 

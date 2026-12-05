@@ -58,6 +58,7 @@ class DshPrepareTests(GateCliFixture):
             DSH_SUPERAGENT_TICKET="TK-1",
             DSH_SUPERAGENT_NAME=NAME,
             DSH_SUPERAGENT_DIR=str(self.dir),
+            GROUNDWORK_SH=self.SHELL,
         )
         environment.update(variables)
         return subprocess.run(
