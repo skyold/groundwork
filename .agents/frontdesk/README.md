@@ -2,7 +2,7 @@
 
 外部前台（接单、调度并让 coding agent 干活的系统）通过 groundwork 的一个通用命令行接入：
 [`frontdesk.py`](../skills/deliver-change/scripts/frontdesk.py)，实现位于
-[`src/groundwork/frontdesk/`](../../src/groundwork/frontdesk/)。前台负责接单与执行，groundwork 负责准入（`admit`）与放行（`gate`）。
+`src/groundwork/frontdesk/`。前台负责接单与执行，groundwork 负责准入（`admit`）与放行（`gate`）。
 这一分工的决定、约束与理由见
 [ADR-016](../../doc/adr/ADR-016-external-frontdesk-integration.md)；本文只说明接口怎么用，不复述也不新增其中的规则。
 
