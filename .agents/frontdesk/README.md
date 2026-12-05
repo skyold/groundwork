@@ -1,0 +1,48 @@
+# 外部前台总览
+
+外部前台（接单、调度并让 coding agent 干活的系统）通过 groundwork 的一个通用命令行接入：
+[`frontdesk.py`](../skills/deliver-change/scripts/frontdesk.py)，实现位于
+[`src/groundwork/frontdesk/`](../../src/groundwork/frontdesk/)。前台负责接单与执行，groundwork 负责准入（`admit`）与放行（`gate`）。
+这一分工的决定、约束与理由见
+[ADR-016](../../doc/adr/ADR-016-external-frontdesk-integration.md)；本文只说明接口怎么用，不复述也不新增其中的规则。
+
+## 通用接口
+
+四个命令与具体前台无关，每次在标准输出写一个 JSON 对象，退出码固定。命令从 groundwork 检出运行，用 `--repo-root` 指向目标仓库的检出（试点中为单独的控制器克隆），控制面状态放在目标检出之外的 `--state-dir`（默认 `$GROUNDWORK_STATE_DIR`，否则 `~/.local/state/groundwork`）。同一目标的 `admit`、`gate`、`settle`、`status` 应使用同一个状态目录。各命令的完整参数以 `frontdesk.py <命令> --help` 为准。
+
+| 命令 | 作用 | 调用时机 | 退出码 |
+|---|---|---|---|
+| `admit` | 对一个 Change Issue 运行目标仓库受信任引用（`--trusted-ref`，默认 `origin/main`）上的 `intake_readiness.py`；契约通过时登记 Requirement、Envelope、Work Graph、Work Item 与 Claim，并在输出中给出分支（`branch`）、基线（`base_sha`）和交付须知片段（`delivery_fragment`）。 | 前台建好工单、agent 开始干活之前。同一个 `--frontdesk`/`--external-ref` 重复调用会返回已有准入，不再重新评估，所以前台重试工单时可以再次调用。 | `0` ADMITTED，`1` NOT_ADMITTED，`2` UNAVAILABLE，`3` NEEDS_HUMAN |
+| `gate` | 对前台开的 PR 在其固定 head SHA 上独立重新验证，并在 PR 上写一条幂等评论，内容为结论、receipt 摘要和所需 Review 等级。 | agent 推送并开出 Draft PR 之后；head 变化（推送修复）后需再次运行。每次都重新验证，不采信任何自报结果。 | `0` PASSED，`1` FAILED，`2` UNAVAILABLE，`3` NEEDS_HUMAN，`4` REFUSED |
+| `settle` | 在 PR 合并或关闭后收尾该准入：释放 Claim，清理 `gate` 的验证 worktree。 | PR 已合并或已关闭之后。PR 仍打开、或找不到对应准入时返回 REFUSED；有 worktree 未能清理时返回 NEEDS_HUMAN，检查后可再次运行。 | `0` SETTLED，`2` UNAVAILABLE，`3` NEEDS_HUMAN，`4` REFUSED |
+| `status` | 只读列出目标仓库的前台准入及其 Claim；`--active` 只列出持有活动 Claim 的准入。 | 任何时候，用于查看占用和排查。 | `0` 成功，`2` UNAVAILABLE |
+
+补充说明：
+
+- UNAVAILABLE（`2`）表示命令此次无法得出结论，例如控制器锁在 `--lock-wait-seconds` 内拿不到、`gh` 或 git 失败、从缺少运行时包的检出运行。它不是否定结论，恢复输入后可以重试。
+- 参数本身错误时由 argparse 在标准错误打印用法并以 `2` 退出，此时标准输出没有 JSON。
+- `frontdesk.py` 从不推送、从不合并；它对 GitHub 的唯一写操作是 `gate` 的 PR 评论（`--no-comment` 可关闭）。
+- `gate` 与 `settle` 的每个结论会在控制数据库旁的 `northstar.jsonl` 追加一行去重记录。
+
+## 信任边界
+
+- 前台不拥有流程权威。放行只以 `gate` 在 groundwork 自己的 worktree 里对 PR 固定 head SHA 的独立验证为准；前台或 agent 自报的测试结果、截图和日志都不作为证据。
+- `gate` 的结论是 Review 的输入，不是批准；验收、合并与关闭 Issue 仍属于人工。
+- `gate` 不是沙箱：被验证的代码以运行者的系统用户身份执行。运行账号、GitHub 账号分离等前提见 `frontdesk.py` 文件开头的说明和各绑定的运维说明。
+- 准入、放行与收尾涉及的规则、风险等级、授权和阈值，一律以 [ADR-016](../../doc/adr/ADR-016-external-frontdesk-integration.md) 和目标仓库的 L2 规范为准。
+
+## 绑定目录约定
+
+每个前台在 `.agents/frontdesk/<name>/` 下有一个薄绑定目录，`<name>` 与 `admit --frontdesk` 使用的前台名一致。绑定目录只放接线：
+
+- 前台何时、以什么参数调用 `admit`，以及如何处理它的退出码；
+- 如何把交付须知交给 agent（例如写到工单 worktree 的 git 目录，再在提示词里指向它）；
+- 安装、配置与运维说明，以及该前台尚待核实的事实。
+
+绑定目录不放规则、风险等级、授权或阈值，也不复制通用层的逻辑；需要这类内容时引用 ADR-016 或目标仓库的 L2 规范。
+
+## 现有绑定
+
+| 绑定 | 前台 | 状态 |
+|---|---|---|
+| [`dsh/`](dsh/README.md) | DSH superagent | W5 暂停 |
