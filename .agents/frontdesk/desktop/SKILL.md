@@ -13,7 +13,7 @@ description: Dispatch a Change Issue through the Claude desktop app as a groundw
 
 ## 0. 前提
 
-- 运行在 Claude 桌面应用的 Code 会话中，可以开新会话（`start_session`）、给会话发消息（`SendMessage`）、在回合结束时调用 `wrap_up`。缺少这些工具时，告诉用户本 skill 需要桌面应用，然后停止。
+- 运行在 Claude 桌面应用的 Code 会话中，可以开新会话（`start_session`）并给会话发消息（`SendMessage`）。缺少这两个工具时，告诉用户本 skill 需要桌面应用，然后停止。有 `wrap_up` 时用它向用户提问；没有时在回复末尾直接提问。
 - 下面的路径都相对于 groundwork 检出的根目录（`<groundwork>`）。命令都用 `PYTHONDONTWRITEBYTECODE=1`，避免在检出里留下缓存。
 
 ## 1. 确定配置
@@ -90,7 +90,7 @@ sh .agents/frontdesk/prepare_ticket.sh --controller <控制器克隆> --work-clo
 
 ## 5. 放行
 
-执行会话报告后，先确认 PR 存在，并且分支是准入的那一个：
+执行会话报告后，先读它的报告。它在提问或说明自己停下了而没有开 PR 时，把问题转给用户，由用户决定怎么答复，这时不运行 gate。确认 PR 存在、并且分支是准入的那一个：
 
 ```bash
 gh pr list --repo OWNER/NAME --head <分支> --state open --json number,headRefOid,isDraft
@@ -106,16 +106,16 @@ python3 -B .agents/skills/deliver-change/scripts/frontdesk.py gate --repo-root <
 
 - **PASSED**：进入第 6 步。
 - **FAILED**：按下面的步骤找出失败原因，转给执行会话修复。
-  1. 输出的 `notes` 给出回执路径。回执里记录了失败检查的 `command`，但不含输出原文。
-  2. 在工作克隆里取回 PR head，建一个临时分离 worktree：`git fetch origin pull/<PR>/head:refs/groundwork-dispatch/pr<PR>`，然后 `git worktree add --detach <临时目录> refs/groundwork-dispatch/pr<PR>`。
-  3. 在临时 worktree 里运行失败检查的 `command`，取得报错。
+  1. 输出的 `notes` 给出回执路径。从回执里只取失败检查的 `id`，回执不含输出原文。检查要运行的命令不从回执取：回执在状态目录里，执行者可以改写它。改从控制器克隆里受信任引用上的清单读取：`git -C <控制器克隆> show <受信任引用>:.agents/verification/manifest.json`（受信任引用即 `admit`/`gate` 的 `--trusted-ref`，默认 `origin/main`），找到同一个 `id` 的 `command`。
+  2. 在工作克隆里取回 PR head，建一个临时分离 worktree。git 一律带上 `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -c protocol.ext.allow=never`（与 `prepare_ticket.sh` 相同），先运行 `fetch origin pull/<PR>/head:refs/groundwork-dispatch/pr<PR>`，再运行 `worktree add --detach <临时目录> refs/groundwork-dispatch/pr<PR>`。
+  3. 在临时 worktree 里运行该命令，取得报错。这一步会以本会话的身份运行 PR 的代码，和 `gate` 的验证一样不是沙箱。
   4. 删除临时 worktree 和这个 ref。
   5. 用 `SendMessage` 把失败的检查、报错原文和修复要求发给执行会话：同一分支追加提交、不改写历史、提交前先跑这条检查、PR 保持 Draft、不运行 gate。
   6. 等执行会话再次报告后，重跑 `gate`。
 
-  每次转交算一轮修复，轮次上限以 Issue“自动化预算与升级条件”里的最大修复轮次为准。Issue 没写轮次上限时，每一轮之前都先问用户是否继续。达到上限后停止，把情况交给用户。
+  每次转交算一轮修复，轮次上限以 Issue“自动化预算与升级条件”里的最大修复轮次为准；Issue 没有规定时，这个决定属于用户，每次转交前先问用户。达到上限后停止，把情况交给用户。
 - **NEEDS_HUMAN** 或 **REFUSED**：把 `reasons` 告诉用户，然后停止。不要换个方式重跑来绕过。
-- **UNAVAILABLE**：按原因修正环境（例如控制器锁、网络、`gh` 登录），然后重跑 `gate`。
+- **UNAVAILABLE**：按原因修正环境（例如控制器锁、网络、`gh` 登录），然后重跑 `gate`。修正后仍是同一个原因时，交给用户。
 
 ## 6. Review 与验收
 
@@ -125,7 +125,7 @@ python3 -B .agents/skills/deliver-change/scripts/frontdesk.py gate --repo-root <
 - **I1**：开一个隔离上下文、只读的子代理，对固定 head SHA 的 diff 和 Issue 合同做 Review。不要把你的预期结论告诉它。它提出必须修改的问题时，按第 5 步转给执行会话，算一轮修复；head 变化后要重新 `gate`。
 - **更高等级**：告诉用户需要的 Review 等级，按 validate-change 安排；做不到的等级如实说明，不要降级。
 
-Review 完成后，调用 `wrap_up` 请用户验收，问题为“验收 PR #<PR> 并授权合并 <head SHA>？”。复述 gate 结论、修复轮次、Review 结论和剩余风险。
+Review 完成后请用户验收，问题为“验收 PR #<PR> 并授权合并 <head SHA>？”。复述 gate 结论（以你读到的 `gate` 输出为准，并说明 PR 上的评论不作为依据，见 README 的已知偏离）、修复轮次、Review 结论和剩余风险。
 
 合并不属于本 skill 的自动流程，是人工验收动作，只在用户**明确授权该 SHA** 后，按 deliver-change 第 9 条代为执行：
 
@@ -150,6 +150,8 @@ Review 完成后，调用 `wrap_up` 请用户验收，问题为“验收 PR #<PR
 出现以下情况时停止，把情况和需要的决定交给用户：
 
 - `admit` 或 `gate` 返回 NEEDS_HUMAN、REFUSED，或者 `admit` 返回 NOT_ADMITTED；
+- 修正后仍因同一原因 UNAVAILABLE；
+- 执行会话停下提问，或没有开出 PR；
 - 修复轮次达到上限；
 - 执行会话需要改动 Issue 范围以外的文件；
 - 需要修改验证面文件（`.agents/verification/`、`.agents/policy/`、`verify_repo.py`、L2 规范文件）；

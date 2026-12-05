@@ -106,4 +106,4 @@ set -- --controller "$controller" --work-clone "$work_clone" --gh-repo "$gh_repo
     --branch-leaf "$name" --dir "$dir" --trusted-ref "$trusted_ref"
 [ "$refresh" -eq 1 ] || set -- "$@" --no-refresh
 [ -z "$state_dir" ] || set -- "$@" --state-dir "$state_dir"
-exec "${GROUNDWORK_SH:-sh}" "$prepare" "$@"
+exec sh "$prepare" "$@"

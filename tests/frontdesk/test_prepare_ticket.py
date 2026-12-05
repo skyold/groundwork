@@ -101,6 +101,12 @@ class PrepareTicketTests(GateCliFixture):
         self.assertIn("not the admitted branch", process.stderr)
         self.assertIn("the admission stands", process.stderr)
 
+    def test_existing_local_branch_from_the_base_is_checked_out(self) -> None:
+        self.git(self.work, "branch", BRANCH, self.base)
+        process = self.prepare()
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(self.git(self.dir, "branch", "--show-current"), BRANCH)
+
     def test_refusals_create_nothing(self) -> None:
         self.intake.write_text(
             json.dumps(intake_payload("NOT_ADMISSIBLE", decision="补齐合同段落")),
