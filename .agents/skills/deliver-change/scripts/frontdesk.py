@@ -17,6 +17,24 @@ Commands (JSON on stdout, fixed exit codes, independent of any front desk):
           Exit 0 SETTLED, 2 UNAVAILABLE, 3 NEEDS_HUMAN, 4 REFUSED.
   status  Read-only list of the front desk admissions of the target repository.
 
+Three more commands serve a front desk that manages several projects and
+dispatches a goal as several Issues (ADR-017). None of them reads or writes a
+Claim, and they change nothing about the four commands above:
+
+  projects  list/show/add/remove the front desk's project registry, a JSON file
+            in the state directory (never in a repository). It only records
+            where each project's clones are and how many tickets may be in
+            flight; it grants no authority.
+  board     Read-only, across every registered project: the active admissions
+            and the free parallel slots. A project whose controller clone is
+            missing or whose database cannot be read reports its own error and
+            does not stop the others. Exit 0, or 2 when any project errored.
+  plan      Offline: order a goal's Issues into waves that may be dispatched in
+            parallel (dependencies, overlapping paths, the front desk's risk
+            ceiling and the verification surface). Exit 0 PLANNED, 3
+            NEEDS_HUMAN (some Issue cannot be dispatched by a front desk), 2 for
+            an input that is not a plan.
+
 The control database lives outside the target checkout, under
 `$GROUNDWORK_STATE_DIR` (default `~/.local/state/groundwork`), one directory
 per target checkout path. Two clones of the same repository therefore get two
@@ -141,6 +159,8 @@ try:
         manifest_command_paths,
         verification_surface_changes,
     )
+    from groundwork.frontdesk import projects as fdprojects  # noqa: E402
+    from groundwork.frontdesk import schedule as fdschedule  # noqa: E402
 except ImportError as exc:  # a derived checkout without the runtime package
     print(
         json.dumps(
@@ -471,12 +491,11 @@ def command_admit(args: argparse.Namespace) -> int:
     return int(payload["exit_code"])
 
 
-def command_status(args: argparse.Namespace) -> int:
-    try:
-        repo_root = repository_root(args.repo_root)
-        database = database_path(state_root(args.state_dir), repo_root)
-    except CommandUnavailable as exc:
-        return unavailable("status", str(exc))
+def read_admissions(
+    state: Path, repo_root: Path, *, active_only: bool
+) -> tuple[Path, list[dict]]:
+    """Read-only admissions of one target; raises CommandUnavailable on a store error."""
+    database = database_path(state, repo_root)
     admissions: list[dict] = []
     if database.exists():
         try:
@@ -485,13 +504,23 @@ def command_status(args: argparse.Namespace) -> int:
                 if store.schema_version() > 0:
                     admissions = list_admissions(store)
         except (ControlPlaneError, OSError, sqlite3.Error) as exc:
-            return unavailable("status", f"control store error: {exc}")
-    if args.active:
+            raise CommandUnavailable(f"control store error: {exc}") from exc
+    if active_only:
         admissions = [
             entry
             for entry in admissions
             if any(claim["state"] == "active" for claim in entry["claims"])
         ]
+    return database, admissions
+
+
+def command_status(args: argparse.Namespace) -> int:
+    try:
+        repo_root = repository_root(args.repo_root)
+        state = state_root(args.state_dir)
+        database, admissions = read_admissions(state, repo_root, active_only=args.active)
+    except CommandUnavailable as exc:
+        return unavailable("status", str(exc))
     emit(
         {
             "schema_version": 1,
@@ -502,6 +531,170 @@ def command_status(args: argparse.Namespace) -> int:
         }
     )
     return 0
+
+
+# -- projects, board and plan (ADR-017) -------------------------------------------
+
+
+def registry_path(state: Path) -> Path:
+    return state / fdprojects.REGISTRY_FILE
+
+
+def load_registry(state: Path) -> tuple:
+    path = registry_path(state)
+    try:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+    except OSError as exc:
+        raise CommandUnavailable(f"cannot read the project registry {path}: {exc}") from exc
+    try:
+        return fdprojects.parse_registry(text)
+    except fdprojects.ProjectInputError as exc:
+        raise CommandUnavailable(f"the project registry {path} is invalid: {exc}") from exc
+
+
+def save_registry(state: Path, projects: tuple) -> None:
+    """Replace the registry atomically; a failure leaves the old file untouched."""
+    path = registry_path(state)
+    text = fdprojects.render_registry(projects)
+    descriptor = None
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, name = tempfile.mkstemp(prefix=".projects-", suffix=".tmp", dir=str(path.parent))
+        temporary = Path(name)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = None
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    except OSError as exc:
+        raise CommandUnavailable(f"cannot write the project registry {path}: {exc}") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def command_projects(args: argparse.Namespace) -> int:
+    try:
+        state = state_root(args.state_dir)
+        projects = load_registry(state)
+        action = args.action
+        selected = None
+        if action == "show":
+            selected = fdprojects.find_project(projects, args.name)
+        elif action == "add":
+            project = fdprojects.make_project(
+                args.name,
+                args.gh_repo,
+                args.work_clone,
+                controller_clone=args.controller_clone,
+                tickets_dir=args.tickets_dir,
+                trusted_ref=args.trusted_ref,
+                max_parallel=args.max_parallel,
+            )
+            projects = fdprojects.add_project(projects, project, replace=args.replace)
+            save_registry(state, projects)
+            selected = project
+        elif action == "remove":
+            projects = fdprojects.remove_project(projects, args.name)
+            save_registry(state, projects)
+    except fdprojects.ProjectInputError as exc:
+        return unavailable("projects", str(exc))
+    except CommandUnavailable as exc:
+        return unavailable("projects", str(exc))
+    payload: dict = {
+        "schema_version": 1,
+        "command": "projects",
+        "action": args.action,
+        "registry": str(registry_path(state)),
+    }
+    if selected is not None:
+        payload["project"] = selected.as_dict()
+    if args.action in ("list", "add", "remove"):
+        payload["projects"] = [project.as_dict() for project in projects]
+    emit(payload)
+    return 0
+
+
+def command_board(args: argparse.Namespace) -> int:
+    try:
+        state = state_root(args.state_dir)
+        projects = load_registry(state)
+        if args.project:
+            projects = (fdprojects.find_project(projects, args.project),)
+    except (CommandUnavailable, fdprojects.ProjectInputError) as exc:
+        return unavailable("board", str(exc))
+    entries: list[dict] = []
+    failed = False
+    for project in projects:
+        entry: dict = {
+            "name": project.name,
+            "gh_repo": project.gh_repo,
+            "controller_clone": project.controller_clone,
+            "max_parallel": project.max_parallel,
+        }
+        controller = Path(project.controller_clone)
+        if not controller.is_dir():
+            # Nothing is admitted until the front desk clones the controller.
+            entry.update(
+                controller_present=False,
+                active=0,
+                free_slots=project.max_parallel,
+                admissions=[],
+            )
+        else:
+            try:
+                _database, admissions = read_admissions(
+                    state, controller.resolve(), active_only=True
+                )
+            except CommandUnavailable as exc:
+                failed = True
+                entry.update(controller_present=True, error=str(exc), admissions=[])
+            else:
+                entry.update(
+                    controller_present=True,
+                    active=len(admissions),
+                    free_slots=max(0, project.max_parallel - len(admissions)),
+                    admissions=admissions,
+                )
+        entries.append(entry)
+    emit(
+        {
+            "schema_version": 1,
+            "command": "board",
+            "projects": entries,
+        }
+    )
+    return EXIT_UNAVAILABLE if failed else 0
+
+
+def command_plan(args: argparse.Namespace) -> int:
+    try:
+        text = sys.stdin.read() if args.items == "-" else Path(args.items).read_text("utf-8")
+        raw = json.loads(text)
+        units = fdschedule.parse_units(raw)
+        max_parallel = args.max_parallel
+        if max_parallel is None:
+            max_parallel = 1
+            if args.project:
+                max_parallel = fdprojects.find_project(
+                    load_registry(state_root(args.state_dir)), args.project
+                ).max_parallel
+        plan = fdschedule.plan_waves(units, max_parallel=max_parallel)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return unavailable("plan", f"cannot read the items: {exc}")
+    except (
+        fdschedule.ScheduleInputError,
+        fdprojects.ProjectInputError,
+        CommandUnavailable,
+    ) as exc:
+        return unavailable("plan", str(exc))
+    emit(plan.as_dict())
+    return plan.exit_code
 
 
 # -- gate and settle -------------------------------------------------------------
@@ -1576,6 +1769,79 @@ def build_parser() -> argparse.ArgumentParser:
         "--active", action="store_true", help="only admissions with an active claim"
     )
     status_parser.set_defaults(handler=command_status)
+
+    projects_parser = sub.add_parser(
+        "projects", help="the front desk's project registry (list, show, add, remove)"
+    )
+    projects_parser.add_argument(
+        "--state-dir",
+        help=f"control state directory (default ${STATE_ENV} or {DEFAULT_STATE_DIR})",
+    )
+    actions = projects_parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="list registered projects")
+    show_parser = actions.add_parser("show", help="show one project")
+    show_parser.add_argument("name")
+    add_parser = actions.add_parser("add", help="register a project")
+    add_parser.add_argument("--name", required=True, help="short lowercase project name")
+    add_parser.add_argument("--gh-repo", required=True, help="OWNER/NAME on GitHub")
+    add_parser.add_argument("--work-clone", required=True, help="absolute path of the working clone")
+    add_parser.add_argument(
+        "--controller-clone",
+        help="absolute path of the separate controller clone (default <repo>-controller beside the working clone)",
+    )
+    add_parser.add_argument(
+        "--tickets-dir",
+        help="absolute path for ticket worktrees (default <repo>-tickets beside the working clone)",
+    )
+    add_parser.add_argument(
+        "--trusted-ref",
+        default=fdprojects.DEFAULT_TRUSTED_REF,
+        help="reviewed ref admission and gate trust (default origin/main)",
+    )
+    add_parser.add_argument(
+        "--max-parallel",
+        type=int,
+        default=fdprojects.DEFAULT_MAX_PARALLEL,
+        help=f"tickets in flight at once, 1-{fdprojects.MAX_PARALLEL_LIMIT} (default 1)",
+    )
+    add_parser.add_argument(
+        "--replace", action="store_true", help="update the project when the name exists"
+    )
+    remove_parser = actions.add_parser(
+        "remove", help="unregister a project (clones and state are left untouched)"
+    )
+    remove_parser.add_argument("name")
+    projects_parser.set_defaults(handler=command_projects)
+
+    board_parser = sub.add_parser(
+        "board", help="active admissions and free slots across registered projects (read-only)"
+    )
+    board_parser.add_argument(
+        "--state-dir",
+        help=f"control state directory (default ${STATE_ENV} or {DEFAULT_STATE_DIR})",
+    )
+    board_parser.add_argument("--project", help="only this registered project")
+    board_parser.set_defaults(handler=command_board)
+
+    plan_parser = sub.add_parser(
+        "plan", help="order a goal's Issues into parallel waves (offline)"
+    )
+    plan_parser.add_argument(
+        "--items",
+        required=True,
+        help='JSON file (or - for stdin): [{"id", "depends_on", "paths", "risk"}, ...]',
+    )
+    plan_parser.add_argument(
+        "--max-parallel",
+        type=int,
+        help="largest wave (default: the --project's max_parallel, else 1)",
+    )
+    plan_parser.add_argument("--project", help="registered project whose max_parallel applies")
+    plan_parser.add_argument(
+        "--state-dir",
+        help=f"control state directory (default ${STATE_ENV} or {DEFAULT_STATE_DIR})",
+    )
+    plan_parser.set_defaults(handler=command_plan)
     return parser
 
 
